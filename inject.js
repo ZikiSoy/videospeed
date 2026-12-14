@@ -1555,12 +1555,12 @@ function analyzeCoverage(ranges, duration) {
       cursor = merged[k][1];
     }
   }
-  if (!firstGap && cursor < duration - 2.0) {
+  if (!firstGap && cursor < duration - 1.0) {
     firstGap = { start: cursor, end: duration };
   }
 
   var pct = Math.min(100, Math.max(0, Math.round((covered / duration) * 100)));
-  var isComplete = firstGap === null || covered >= duration - 2.0;
+  var isComplete = firstGap === null || covered >= duration - 1.0;
   return { covered: covered, pct: pct, firstGap: firstGap, isComplete: isComplete };
 }
 
@@ -1772,13 +1772,17 @@ function downloadVideo(video) {
   }
 
   var duration = video.duration;
-  var ranges = info.capturedRanges.length ? info.capturedRanges : getRangesFromVideoBuffered(video);
+  var ranges =
+    info.trackCount > 1 || info.capturedRanges.length
+      ? info.capturedRanges
+      : getRangesFromVideoBuffered(video);
   var cov = analyzeCoverage(ranges, duration);
   var alreadyComplete =
-    !isFinite(duration) ||
-    duration <= 0 ||
-    cov.isComplete ||
-    (info.readyState === "ended" && cov.covered >= duration - 2.5);
+    !info.anyUpdating &&
+    (!isFinite(duration) ||
+      duration <= 0 ||
+      cov.isComplete ||
+      (info.readyState === "ended" && cov.covered >= duration - 1.5));
 
   if (alreadyComplete) {
     saveMseCapturedTracks(video);
@@ -1862,9 +1866,10 @@ function downloadVideo(video) {
     var now = Date.now();
     var curInfo = capture.getCaptureInfo(video);
     var curDuration = video.duration;
-    var curRanges = curInfo.capturedRanges.length
-      ? curInfo.capturedRanges
-      : getRangesFromVideoBuffered(video);
+    var curRanges =
+      curInfo.trackCount > 1 || curInfo.capturedRanges.length
+        ? curInfo.capturedRanges
+        : getRangesFromVideoBuffered(video);
     var curCov = analyzeCoverage(curRanges, curDuration);
 
     if (curInfo.totalBytes > lastBytes || curCov.covered > lastCovered + 0.25) {
@@ -1881,8 +1886,9 @@ function downloadVideo(video) {
     );
 
     var done =
-      curCov.isComplete ||
-      (curInfo.readyState === "ended" && curCov.covered >= curDuration - 2.5);
+      !curInfo.anyUpdating &&
+      (curCov.isComplete ||
+        (curInfo.readyState === "ended" && curCov.covered >= curDuration - 1.5));
 
     if (done) {
       finishAndRestore(true);

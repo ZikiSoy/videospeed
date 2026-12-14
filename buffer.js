@@ -890,11 +890,35 @@
     var moov = null;
     var fragments = [];
     var pendingMoof = null;
+    var carry = null;
 
     for (var i = 0; i < chunks.length; i++) {
       var bytes = chunks[i];
-      iterateBoxes(bytes, 0, bytes.length, function (type, start, bodyStart, end) {
-        var slice = bytes.subarray(start, end);
+      if (carry && carry.length) {
+        var combined = new Uint8Array(carry.length + bytes.length);
+        combined.set(carry, 0);
+        combined.set(bytes, carry.length);
+        bytes = combined;
+        carry = null;
+      }
+
+      var pos = 0;
+      var len = bytes.length;
+      while (pos + 8 <= len) {
+        var size = readUint32(bytes, pos);
+        var type = readBoxType(bytes, pos + 4);
+        var header = 8;
+        if (size === 1) {
+          if (pos + 16 > len) break;
+          size = readUint32(bytes, pos + 8) * 4294967296 + readUint32(bytes, pos + 12);
+          header = 16;
+        } else if (size === 0) {
+          size = len - pos;
+        }
+        if (size < header) break;
+        if (pos + size > len) break; // incomplete box, carry over to next chunk
+
+        var slice = bytes.subarray(pos, pos + size);
         if (type === "ftyp") {
           ftyp = slice;
         } else if (type === "moov") {
@@ -905,7 +929,12 @@
           fragments.push({ moof: pendingMoof, mdat: slice });
           pendingMoof = null;
         }
-      });
+        pos += size;
+      }
+
+      if (pos < len) {
+        carry = bytes.subarray(pos);
+      }
     }
     return { ftyp: ftyp, moov: moov, fragments: fragments };
   }
@@ -1091,24 +1120,61 @@
     };
   }
 
-  function getCapturedRangesForMs(msState) {
-    // Prefer video buffer ranges; fall back to any buffer with ranges.
-    var primary = msState.buffers.filter(function (b) {
-      return b.kind === "video" && b.capturedRanges.length > 0;
-    });
-    var list = primary.length > 0 ? primary : msState.buffers;
-    var merged = [];
-    for (var i = 0; i < list.length; i++) {
-      merged = mergeRanges(merged, list[i].capturedRanges);
+  function intersectRanges(a, b) {
+    var out = [];
+    var i = 0;
+    var j = 0;
+    while (i < a.length && j < b.length) {
+      var start = Math.max(a[i][0], b[j][0]);
+      var end = Math.min(a[i][1], b[j][1]);
+      if (end > start) {
+        out.push([start, end]);
+      }
+      if (a[i][1] < b[j][1]) i++;
+      else j++;
     }
-    return merged;
+    return out;
+  }
+
+  function getCapturedRangesForMs(msState) {
+    // When both video and audio buffers exist, require BOTH to be buffered
+    // (intersection of ranges) so audio is never cut off early.
+    var active = msState.buffers.filter(function (b) {
+      return (b.kind === "video" || b.kind === "audio") && b.chunks.length > 0;
+    });
+    if (!active.length) {
+      active = msState.buffers.filter(function (b) {
+        return b.capturedRanges.length > 0;
+      });
+    }
+    if (!active.length) return [];
+
+    // Group by kind (union within same kind, intersect across video & audio)
+    var byKind = {};
+    for (var i = 0; i < active.length; i++) {
+      var k = active[i].kind;
+      byKind[k] = mergeRanges(byKind[k] || [], active[i].capturedRanges);
+    }
+    var kinds = Object.keys(byKind);
+    var result = byKind[kinds[0]];
+    for (var j = 1; j < kinds.length; j++) {
+      result = intersectRanges(result, byKind[kinds[j]]);
+    }
+    return result;
   }
 
   window.__vscCapture = {
     getCaptureInfo: function (video) {
       var msState = findMsStateForVideo(video);
       if (!msState) {
-        return { hasCapture: false, readyState: "", totalBytes: 0, capturedRanges: [], trackCount: 0 };
+        return {
+          hasCapture: false,
+          readyState: "",
+          totalBytes: 0,
+          capturedRanges: [],
+          trackCount: 0,
+          anyUpdating: false
+        };
       }
       var readyState = "";
       try {
@@ -1117,12 +1183,22 @@
       var activeBuffers = msState.buffers.filter(function (b) {
         return b.chunks.length > 0;
       });
+      var anyUpdating = false;
+      for (var i = 0; i < msState.buffers.length; i++) {
+        try {
+          if (msState.buffers[i].sourceBuffer.updating) {
+            anyUpdating = true;
+            break;
+          }
+        } catch (e) {}
+      }
       return {
         hasCapture: activeBuffers.length > 0,
         readyState: readyState,
         totalBytes: msState.totalBytes,
         capturedRanges: getCapturedRangesForMs(msState),
-        trackCount: activeBuffers.length
+        trackCount: activeBuffers.length,
+        anyUpdating: anyUpdating
       };
     },
     buildBlobs: function (video) {
