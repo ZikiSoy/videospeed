@@ -10,6 +10,7 @@ var tcDefaults = {
   enabled: true, // default enabled
   debugLogging: false, // default: false
   controllerOpacity: 0.3, // default: 0.3
+  videoCacheTime: 10, // default: 10 minutes cache
   keyBindings: [
     { action: "display", key: 86, value: 0, force: false, predefined: true }, // V
     { action: "slower", key: 83, value: 0.1, force: false, predefined: true }, // S
@@ -133,7 +134,7 @@ function updateCustomShortcutInputText(inputItem, keyCode) {
 }
 
 // List of custom actions for which customValue should be disabled
-var customActionsNoValues = ["pause", "muted", "mark", "jump", "display", "resetRatio"];
+var customActionsNoValues = ["pause", "muted", "mark", "jump", "display", "resetRatio", "download"];
 
 function appendOption(select, value, label) {
   var option = document.createElement("option");
@@ -160,6 +161,7 @@ function add_shortcut() {
     ["pause", "Pause"],
     ["mark", "Set marker"],
     ["jump", "Jump to marker"],
+    ["download", "Download buffered video"],
     ["display", "Show/hide controller"]
   ].forEach(function (item) {
     appendOption(customDo, item[0], item[1]);
@@ -256,6 +258,7 @@ function save_options() {
   var debugLogging = document.getElementById("debugLogging").checked;
   var startHidden = document.getElementById("startHidden").checked;
   var controllerOpacity = document.getElementById("controllerOpacity").value;
+  var videoCacheTime = Number(document.getElementById("videoCacheTime").value);
   var blacklist = document.getElementById("blacklist").value;
 
   chrome.storage.sync.remove([
@@ -280,6 +283,7 @@ function save_options() {
       debugLogging: debugLogging,
       startHidden: startHidden,
       controllerOpacity: controllerOpacity,
+      videoCacheTime: isNaN(videoCacheTime) ? 10 : videoCacheTime,
       keyBindings: keyBindings,
       blacklist: blacklist.replace(regStrip, "")
     },
@@ -305,6 +309,8 @@ function restore_options() {
     document.getElementById("startHidden").checked = storage.startHidden;
     document.getElementById("controllerOpacity").value =
       storage.controllerOpacity;
+    document.getElementById("videoCacheTime").value =
+      storage.videoCacheTime !== undefined ? storage.videoCacheTime : 10;
     document.getElementById("blacklist").value = storage.blacklist;
 
     // ensure that there is a "display" binding for upgrades from versions that had it as a separate binding

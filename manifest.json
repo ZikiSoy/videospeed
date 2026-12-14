@@ -18,7 +18,10 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage"],
+  "permissions": ["storage", "downloads"],
+  "background": {
+    "scripts": ["background.js"]
+  },
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
@@ -32,6 +35,18 @@
     "default_popup": "popup.html"
   },
   "content_scripts": [
+    {
+      "all_frames": true,
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "match_about_blank": true,
+      "exclude_matches": [
+        "https://plus.google.com/hangouts/*",
+        "https://hangouts.google.com/*",
+        "https://meet.google.com/*"
+      ],
+      "run_at": "document_start",
+      "js": ["buffer.js"]
+    },
     {
       "all_frames": true,
       "matches": ["http://*/*", "https://*/*", "file:///*"],

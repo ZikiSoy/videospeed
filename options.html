@@ -216,6 +216,11 @@
         <input id="controllerOpacity" type="text" value="" />
       </div>
       <div class="row">
+        <label for="videoCacheTime">Video buffer cache time (minutes)<br />
+        <em>Forward buffer target for hls.js, dash.js, Shaka and Video.js players (default: 10, 0 = leave the site&#39;s setting). Not every site can be affected.</em></label>
+        <input id="videoCacheTime" type="number" min="0" max="120" step="1" value="10" />
+      </div>
+      <div class="row">
         <label for="blacklist"
           >Sites on which extension is disabled<br />
           (one per line)<br />

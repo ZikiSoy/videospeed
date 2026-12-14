@@ -360,6 +360,9 @@ function defineVideoController() {
   };
 
   tc.videoController.prototype.remove = function () {
+    if (this.downloadJob && typeof this.downloadJob.cancel === "function") {
+      this.downloadJob.cancel(false);
+    }
     this.div.remove();
     this.video.removeEventListener("play", this.handlePlay);
     this.video.removeEventListener("seek", this.handleSeek);
@@ -415,6 +418,12 @@ function defineVideoController() {
       { action: "slower", label: "−" },
       { action: "faster", label: "+" },
       { action: "advance", className: "rw", label: "»" },
+      {
+        action: "download",
+        className: "downloadButton",
+        label: "↓",
+        title: "Download buffered video (accelerates buffering if incomplete)"
+      },
       { action: "display", className: "hideButton", label: "×" }
     ].forEach(function (control) {
       var button = document.createElement("button");
@@ -422,6 +431,9 @@ function defineVideoController() {
       button.textContent = control.label;
       if (control.className) {
         button.classList.add(control.className);
+      }
+      if (control.title) {
+        button.title = control.title;
       }
       controls.appendChild(button);
     });
@@ -460,6 +472,8 @@ function defineVideoController() {
       .addEventListener("mousedown", (e) => e.stopPropagation(), false);
 
     this.speedIndicator = shadow.querySelector("span");
+    this.downloadButton = shadow.querySelector("button.downloadButton");
+    this.shadowController = controller;
     var fragment = document.createDocumentFragment();
     fragment.appendChild(wrapper);
 
@@ -635,6 +649,21 @@ function initializeNow(document) {
 
   if (!window.vscMessageListenerAdded) {
     window.addEventListener("message", function(event) {
+      if (event.data && event.data.vscTitleRequest) {
+        try {
+          if (event.source && typeof event.source.postMessage === "function") {
+            event.source.postMessage(
+              {
+                vscTitleResponse: true,
+                requestId: event.data.requestId,
+                title: extractTitleFromDocument(document, null)
+              },
+              "*"
+            );
+          }
+        } catch (e) {}
+        return;
+      }
       if (event.data && event.data.vscCommand) {
         if (event.data.originId && event.data.originId === vscFrameId) {
           log("Ignoring frame command originating from self", 5);
@@ -993,6 +1022,8 @@ function runAction(action, value, e) {
         setMark(v);
       } else if (action === "jump") {
         jumpToMark(v);
+      } else if (action === "download") {
+        downloadVideo(v);
       }
     } else {
       log("Skipping media element because it has vsc-cancelled class", 5);
@@ -1146,4 +1177,740 @@ function showController(controller) {
     timer = false;
     log("Hiding controller", 5);
   }, 2000);
+}
+
+// --- Buffered video download & accelerated caching ---------------------------
+
+function sanitizeFilename(name) {
+  var cleaned = String(name || "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[<>:"/\\|?*]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+  if (cleaned.length > 150) {
+    cleaned = cleaned.slice(0, 150).trim();
+  }
+  return cleaned || "video";
+}
+
+function isGenericTitle(str, doc) {
+  if (!str) return true;
+  var s = str.trim().toLowerCase();
+  if (s.length < 2) return true;
+  if (
+    /^(video|player|embed|embedded|untitled|index|home|watch|loading|play|stream|movie|media)(\s+(player|video))?$/.test(
+      s
+    )
+  ) {
+    return true;
+  }
+  if (/^https?:\/\//.test(s)) return true;
+  try {
+    var host = (doc && doc.location ? doc.location.hostname : location.hostname)
+      .replace(/^www\./, "")
+      .toLowerCase();
+    var hostRoot = host.split(".")[0];
+    if (s === host || s === hostRoot) return true;
+    var siteMeta =
+      doc && doc.querySelector('meta[property="og:site_name"]');
+    if (siteMeta && siteMeta.content && s === siteMeta.content.trim().toLowerCase()) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function isInsideExcludedContainer(el) {
+  if (!el || typeof el.closest !== "function") return false;
+  return Boolean(
+    el.closest(
+      'header, nav, footer, aside, [role="navigation"], [role="banner"], ' +
+        '[class*="caption"], [class*="text-track"], [class*="ytp-caption"], ' +
+        '[class*="vjs-text-track"], [class*="subtitles-container"], .vsc-controller'
+    )
+  );
+}
+
+function getVisibleText(el) {
+  if (!el) return "";
+  try {
+    var style = window.getComputedStyle(el);
+    if (style && (style.display === "none" || style.visibility === "hidden")) {
+      return "";
+    }
+  } catch (e) {}
+  return (el.textContent || "").replace(/\s+/g, " ").trim();
+}
+
+function pickFirstSelectorText(doc, selectors, allowExcluded) {
+  for (var i = 0; i < selectors.length; i++) {
+    var nodes;
+    try {
+      nodes = doc.querySelectorAll(selectors[i]);
+    } catch (e) {
+      continue;
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      var el = nodes[j];
+      if (!allowExcluded && isInsideExcludedContainer(el)) continue;
+      var text = getVisibleText(el);
+      if (text && text.length >= 2 && text.length <= 240 && !isGenericTitle(text, doc)) {
+        return text;
+      }
+    }
+  }
+  return "";
+}
+
+function extractTitleFromDocument(doc, video) {
+  if (!doc) return "";
+
+  // 1. Explicit video-title elements on popular & generic video sites
+  var explicitVideoTitle = pickFirstSelectorText(
+    doc,
+    [
+      "ytd-watch-metadata h1 yt-formatted-string",
+      "h1.ytd-video-primary-info-renderer",
+      "h1.video-title",
+      '[class*="video-title"]',
+      '[class*="videoTitle"]',
+      '[class*="video_title"]',
+      '[class*="player-title"]',
+      '[class*="media-title"]',
+      '[data-testid*="video-title"]',
+      '[itemprop="name"]'
+    ],
+    false
+  );
+  if (explicitVideoTitle) return explicitVideoTitle;
+
+  // 2. Structured metadata & document <title>
+  var ogTitle = "";
+  try {
+    var meta =
+      doc.querySelector('meta[property="og:title"]') ||
+      doc.querySelector('meta[name="twitter:title"]') ||
+      doc.querySelector('meta[name="title"]');
+    if (meta && meta.content) {
+      ogTitle = meta.content.replace(/\s+/g, " ").trim();
+    }
+  } catch (e) {}
+
+  var docTitle = (doc.title || "").replace(/\s+/g, " ").trim();
+
+  // If og:title is clean and docTitle just appends " - SiteName", prefer og:title.
+  if (ogTitle && !isGenericTitle(ogTitle, doc)) {
+    if (!docTitle || isGenericTitle(docTitle, doc) || docTitle.indexOf(ogTitle) === 0) {
+      return ogTitle;
+    }
+  }
+
+  // 3. Document <title> if meaningful
+  if (docTitle && !isGenericTitle(docTitle, doc)) {
+    return docTitle;
+  }
+
+  // 4. Webpage headings & subtitle elements (excluding nav/header/footer/captions)
+  var headingOrSubtitle = pickFirstSelectorText(
+    doc,
+    [
+      "main h1",
+      "article h1",
+      "h1",
+      '[class*="episode-title"]',
+      '[class*="subtitle"]',
+      '[class*="sub-title"]',
+      '[class*="sub_title"]',
+      "main h2",
+      "h2"
+    ],
+    false
+  );
+  if (headingOrSubtitle) return headingOrSubtitle;
+
+  if (ogTitle) return ogTitle;
+  if (docTitle) return docTitle;
+
+  // 5. Media element attributes
+  if (video) {
+    var attrs = [
+      video.title,
+      video.getAttribute("aria-label"),
+      video.dataset ? video.dataset.title : ""
+    ];
+    for (var k = 0; k < attrs.length; k++) {
+      var val = (attrs[k] || "").replace(/\s+/g, " ").trim();
+      if (val && !isGenericTitle(val, doc)) return val;
+    }
+
+    // 6. URL path basename for direct media URLs
+    var src = video.currentSrc || video.src || "";
+    if (src && src.indexOf("blob:") !== 0) {
+      try {
+        var u = new URL(src, doc.baseURI || location.href);
+        var seg = decodeURIComponent(u.pathname.split("/").pop() || "");
+        seg = seg.replace(/\.[a-z0-9]{2,5}$/i, "").trim();
+        if (seg && !isGenericTitle(seg, doc)) return seg;
+      } catch (e) {}
+    }
+  }
+
+  return "";
+}
+
+function resolveVideoTitle(video) {
+  return new Promise(function (resolve) {
+    var localTitle = extractTitleFromDocument(document, video);
+
+    // If in top frame, use local title directly.
+    if (!inIframe()) {
+      resolve(sanitizeFilename(localTitle));
+      return;
+    }
+
+    // Try same-origin top document first.
+    try {
+      var topDoc = window.top.document;
+      if (topDoc) {
+        var topTitle = extractTitleFromDocument(topDoc, null);
+        if (topTitle) {
+          resolve(sanitizeFilename(topTitle));
+          return;
+        }
+      }
+    } catch (e) {}
+
+    // Cross-origin iframe: ask top window via postMessage with short timeout.
+    var requestId = vscFrameId + "-title-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    var settled = false;
+
+    function finish(t) {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("message", onMsg);
+      clearTimeout(tid);
+      resolve(sanitizeFilename(t || localTitle));
+    }
+
+    function onMsg(event) {
+      if (event.data && event.data.vscTitleResponse && event.data.requestId === requestId) {
+        finish(event.data.title || localTitle);
+      }
+    }
+
+    window.addEventListener("message", onMsg);
+    var tid = setTimeout(function () {
+      finish(localTitle);
+    }, 200);
+
+    try {
+      window.top.postMessage({ vscTitleRequest: true, requestId: requestId }, "*");
+    } catch (e) {
+      finish(localTitle);
+    }
+  });
+}
+
+function guessExtFromUrl(url) {
+  if (!url || url.indexOf("blob:") === 0) return "";
+  try {
+    var pathname = new URL(url, location.href).pathname;
+    var match = pathname.match(/\.([a-z0-9]{2,5})$/i);
+    if (match) {
+      var ext = match[1].toLowerCase();
+      if (
+        ["mp4", "m4v", "m4a", "webm", "ts", "mkv", "mov", "ogv", "ogg", "flv", "mp3", "aac", "3gp"].indexOf(
+          ext
+        ) !== -1
+      ) {
+        return ext;
+      }
+    }
+  } catch (e) {}
+  return "";
+}
+
+function guessExtFromMimeAndUrl(mimeType, url, firstBytes) {
+  var base = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (base && base !== "application/octet-stream" && base !== "binary/octet-stream") {
+    if (window.__vscCapture && typeof window.__vscCapture.mimeToExt === "function") {
+      return window.__vscCapture.mimeToExt(base, firstBytes);
+    }
+  }
+  var fromUrl = guessExtFromUrl(url);
+  if (fromUrl) return fromUrl;
+  if (window.__vscCapture && typeof window.__vscCapture.mimeToExt === "function") {
+    return window.__vscCapture.mimeToExt(base, firstBytes);
+  }
+  return "mp4";
+}
+
+function triggerBlobDownload(blob, filename) {
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  (document.body || document.documentElement).appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function () {
+    URL.revokeObjectURL(url);
+  }, 60000);
+}
+
+function triggerUrlDownloadFallback(url, filename) {
+  if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+    try {
+      chrome.runtime.sendMessage(
+        { type: "vscDownload", url: url, filename: filename },
+        function (resp) {
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            var a = document.createElement("a");
+            a.href = url;
+            a.download = filename;
+            a.target = "_blank";
+            a.rel = "noopener";
+            a.style.display = "none";
+            (document.body || document.documentElement).appendChild(a);
+            a.click();
+            a.remove();
+          }
+        }
+      );
+      return;
+    } catch (e) {}
+  }
+  var a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.style.display = "none";
+  (document.body || document.documentElement).appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function getRangesFromVideoBuffered(video) {
+  var ranges = [];
+  try {
+    var b = video.buffered;
+    for (var i = 0; i < b.length; i++) {
+      ranges.push([b.start(i), b.end(i)]);
+    }
+  } catch (e) {}
+  return ranges;
+}
+
+function analyzeCoverage(ranges, duration) {
+  if (!isFinite(duration) || duration <= 0) {
+    return { covered: 0, pct: 100, firstGap: null, isComplete: true };
+  }
+  var sorted = ranges
+    .map(function (r) {
+      return [Math.max(0, r[0]), Math.min(duration, r[1])];
+    })
+    .filter(function (r) {
+      return r[1] > r[0];
+    })
+    .sort(function (a, b) {
+      return a[0] - b[0];
+    });
+
+  var merged = [];
+  for (var i = 0; i < sorted.length; i++) {
+    if (!merged.length || sorted[i][0] > merged[merged.length - 1][1] + 0.5) {
+      merged.push([sorted[i][0], sorted[i][1]]);
+    } else if (sorted[i][1] > merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = sorted[i][1];
+    }
+  }
+
+  var covered = 0;
+  for (var j = 0; j < merged.length; j++) {
+    covered += merged[j][1] - merged[j][0];
+  }
+
+  var firstGap = null;
+  var cursor = 0;
+  for (var k = 0; k < merged.length; k++) {
+    if (merged[k][0] > cursor + 1.5) {
+      firstGap = { start: cursor, end: merged[k][0] };
+      break;
+    }
+    if (merged[k][1] > cursor) {
+      cursor = merged[k][1];
+    }
+  }
+  if (!firstGap && cursor < duration - 2.0) {
+    firstGap = { start: cursor, end: duration };
+  }
+
+  var pct = Math.min(100, Math.max(0, Math.round((covered / duration) * 100)));
+  var isComplete = firstGap === null || covered >= duration - 2.0;
+  return { covered: covered, pct: pct, firstGap: firstGap, isComplete: isComplete };
+}
+
+function setDownloadButtonState(video, state, label, title) {
+  if (!video || !video.vsc) return;
+  var btn = video.vsc.downloadButton;
+  var ctrl = video.vsc.shadowController;
+  if (!btn) return;
+  if (state === "active") {
+    btn.classList.add("downloading");
+    if (ctrl) ctrl.classList.add("vsc-downloading");
+  } else {
+    btn.classList.remove("downloading");
+    if (ctrl) ctrl.classList.remove("vsc-downloading");
+  }
+  if (label !== undefined) btn.textContent = label;
+  if (title !== undefined) btn.title = title;
+}
+
+function flashDownloadResult(video, symbol, tooltip) {
+  setDownloadButtonState(video, "idle", symbol, tooltip);
+  setTimeout(function () {
+    if (video && video.vsc && !video.vsc.downloadJob) {
+      setDownloadButtonState(
+        video,
+        "idle",
+        "↓",
+        "Download buffered video (accelerates buffering if incomplete)"
+      );
+    }
+  }, 1800);
+}
+
+function saveMseCapturedTracks(video) {
+  if (!window.__vscCapture) {
+    flashDownloadResult(video, "!", "MSE capture unavailable");
+    return;
+  }
+  var result = window.__vscCapture.buildBlobs(video);
+  if (!result || !result.tracks || !result.tracks.length) {
+    flashDownloadResult(video, "!", "No buffered media captured yet");
+    return;
+  }
+
+  resolveVideoTitle(video).then(function (title) {
+    var tracks = result.tracks;
+    if (tracks.length === 1) {
+      triggerBlobDownload(tracks[0].blob, title + "." + tracks[0].ext);
+    } else {
+      // Multiple tracks (e.g. separate video + audio SourceBuffers)
+      var videoCount = 0;
+      var audioCount = 0;
+      tracks.forEach(function (track, idx) {
+        var suffix = "";
+        if (track.kind === "audio") {
+          audioCount++;
+          suffix = audioCount > 1 ? " (audio " + audioCount + ")" : " (audio)";
+        } else if (track.kind === "video") {
+          videoCount++;
+          suffix = videoCount > 1 ? " (video " + videoCount + ")" : "";
+        } else {
+          suffix = " (track " + (idx + 1) + ")";
+        }
+        var fname = title + suffix + "." + track.ext;
+        setTimeout(function () {
+          triggerBlobDownload(track.blob, fname);
+        }, idx * 350);
+      });
+    }
+    flashDownloadResult(video, "✓", "Saved: " + title);
+  });
+}
+
+function downloadDirectVideo(video, src) {
+  if (video.vsc.downloadJob) return;
+
+  var aborted = false;
+  var controller = typeof AbortController === "function" ? new AbortController() : null;
+  video.vsc.downloadJob = {
+    cancel: function () {
+      aborted = true;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (e) {}
+      }
+      video.vsc.downloadJob = null;
+      setDownloadButtonState(
+        video,
+        "idle",
+        "↓",
+        "Download buffered video (accelerates buffering if incomplete)"
+      );
+    }
+  };
+
+  setDownloadButtonState(video, "active", "0%", "Downloading video... Click to cancel");
+
+  resolveVideoTitle(video).then(function (title) {
+    if (aborted) return;
+
+    var fetchOpts = { credentials: "include" };
+    if (controller) fetchOpts.signal = controller.signal;
+
+    fetch(src, fetchOpts)
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("HTTP " + response.status);
+        }
+        var contentType = response.headers.get("content-type") || "";
+        var total = Number(response.headers.get("content-length")) || 0;
+
+        if (!response.body || typeof response.body.getReader !== "function") {
+          return response.blob().then(function (blob) {
+            return { blob: blob, contentType: contentType || blob.type, firstBytes: null };
+          });
+        }
+
+        var reader = response.body.getReader();
+        var chunks = [];
+        var received = 0;
+        var firstBytes = null;
+
+        function pump() {
+          return reader.read().then(function (res) {
+            if (aborted) {
+              try {
+                reader.cancel();
+              } catch (e) {}
+              return null;
+            }
+            if (res.done) {
+              var cleanType = contentType.split(";")[0].trim() || "application/octet-stream";
+              return {
+                blob: new Blob(chunks, { type: cleanType }),
+                contentType: contentType,
+                firstBytes: firstBytes
+              };
+            }
+            var val = res.value;
+            if (!firstBytes && val && val.length) {
+              firstBytes = val.slice(0, Math.min(val.length, 256));
+            }
+            chunks.push(val);
+            received += val.byteLength;
+            if (total > 0) {
+              var pct = Math.min(99, Math.round((received / total) * 100));
+              setDownloadButtonState(
+                video,
+                "active",
+                pct + "%",
+                "Downloading " + pct + "%... Click to cancel"
+              );
+            } else {
+              var mb = (received / (1024 * 1024)).toFixed(1);
+              setDownloadButtonState(
+                video,
+                "active",
+                mb + "M",
+                "Downloading " + mb + " MB... Click to cancel"
+              );
+            }
+            return pump();
+          });
+        }
+
+        return pump();
+      })
+      .then(function (res) {
+        if (aborted || !res) return;
+        video.vsc.downloadJob = null;
+        var ext = guessExtFromMimeAndUrl(res.contentType, src, res.firstBytes);
+        triggerBlobDownload(res.blob, title + "." + ext);
+        flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+      })
+      .catch(function (err) {
+        if (aborted) return;
+        log("Direct fetch failed, falling back to browser download: " + err, 4);
+        video.vsc.downloadJob = null;
+        var ext = guessExtFromUrl(src) || "mp4";
+        triggerUrlDownloadFallback(src, title + "." + ext);
+        flashDownloadResult(video, "✓", "Download started: " + title + "." + ext);
+      });
+  });
+}
+
+function downloadVideo(video) {
+  if (!video || !video.vsc) return;
+
+  // Clicking again while active: save what's buffered so far (MSE) or cancel (direct fetch).
+  if (video.vsc.downloadJob) {
+    video.vsc.downloadJob.cancel(true);
+    return;
+  }
+
+  var src = video.currentSrc || video.src || "";
+  var capture = window.__vscCapture;
+  var info = capture ? capture.getCaptureInfo(video) : null;
+
+  // Direct progressive video (non-blob URL without MSE capture)
+  if (src && src.indexOf("blob:") !== 0 && (!info || !info.hasCapture)) {
+    downloadDirectVideo(video, src);
+    return;
+  }
+
+  if (!capture || !info || !info.hasCapture) {
+    flashDownloadResult(video, "!", "No buffered video stream detected yet");
+    return;
+  }
+
+  var duration = video.duration;
+  var ranges = info.capturedRanges.length ? info.capturedRanges : getRangesFromVideoBuffered(video);
+  var cov = analyzeCoverage(ranges, duration);
+  var alreadyComplete =
+    !isFinite(duration) ||
+    duration <= 0 ||
+    cov.isComplete ||
+    (info.readyState === "ended" && cov.covered >= duration - 2.5);
+
+  if (alreadyComplete) {
+    saveMseCapturedTracks(video);
+    return;
+  }
+
+  // Not fully buffered yet -> accelerate buffering until complete, then save!
+  var origState = {
+    currentTime: video.currentTime,
+    paused: video.paused,
+    muted: video.muted,
+    playbackRate: video.playbackRate
+  };
+
+  var lastBytes = info.totalBytes;
+  var lastCovered = cov.covered;
+  var lastProgressAt = Date.now();
+  var lastSeekAt = 0;
+  var finished = false;
+  var tickId = null;
+
+  function finishAndRestore(shouldSave) {
+    if (finished) return;
+    finished = true;
+    if (tickId !== null) {
+      clearInterval(tickId);
+      tickId = null;
+    }
+    video.vsc.downloadJob = null;
+    try {
+      capture.restoreBuffer();
+    } catch (e) {}
+
+    // Restore player state cleanly
+    try {
+      video.muted = origState.muted;
+      video.playbackRate = origState.playbackRate;
+      video.currentTime = origState.currentTime;
+      if (origState.paused) {
+        video.pause();
+      } else {
+        var p = video.play();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+    } catch (e) {}
+
+    if (shouldSave) {
+      saveMseCapturedTracks(video);
+    } else {
+      setDownloadButtonState(
+        video,
+        "idle",
+        "↓",
+        "Download buffered video (accelerates buffering if incomplete)"
+      );
+    }
+  }
+
+  video.vsc.downloadJob = {
+    cancel: function (saveNow) {
+      finishAndRestore(Boolean(saveNow));
+    }
+  };
+
+  setDownloadButtonState(
+    video,
+    "active",
+    cov.pct + "%",
+    "Accelerating buffer (" + cov.pct + "%)... Click again to save now"
+  );
+
+  try {
+    capture.boostBuffer(duration + 60);
+  } catch (e) {}
+  try {
+    video.muted = true;
+  } catch (e) {}
+
+  tickId = setInterval(function () {
+    if (finished) return;
+    var now = Date.now();
+    var curInfo = capture.getCaptureInfo(video);
+    var curDuration = video.duration;
+    var curRanges = curInfo.capturedRanges.length
+      ? curInfo.capturedRanges
+      : getRangesFromVideoBuffered(video);
+    var curCov = analyzeCoverage(curRanges, curDuration);
+
+    if (curInfo.totalBytes > lastBytes || curCov.covered > lastCovered + 0.25) {
+      lastBytes = curInfo.totalBytes;
+      lastCovered = curCov.covered;
+      lastProgressAt = now;
+    }
+
+    setDownloadButtonState(
+      video,
+      "active",
+      curCov.pct + "%",
+      "Accelerating buffer (" + curCov.pct + "%)... Click again to save now"
+    );
+
+    var done =
+      curCov.isComplete ||
+      (curInfo.readyState === "ended" && curCov.covered >= curDuration - 2.5);
+
+    if (done) {
+      finishAndRestore(true);
+      return;
+    }
+
+    var stalledMs = now - lastProgressAt;
+
+    // Pump the buffer by seeking to the first unbuffered gap when the player slows or hits MSE window cap.
+    if (curCov.firstGap) {
+      var targetTime = Math.min(
+        Math.max(0, curCov.firstGap.start - 0.5),
+        Math.max(0, curDuration - 0.5)
+      );
+      var farFromGap = Math.abs(video.currentTime - targetTime) > 2.0;
+
+      if (farFromGap && (stalledMs > 700 || (now - lastSeekAt > 1500 && curCov.firstGap.start - video.currentTime > 12))) {
+        try {
+          video.currentTime = targetTime;
+          lastSeekAt = now;
+        } catch (e) {}
+      }
+
+      // Some players only fetch segments while playing; kick-start muted playback if stalled.
+      if (video.paused && stalledMs > 1200) {
+        try {
+          var playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(function () {});
+          }
+        } catch (e) {}
+      }
+    }
+
+    // Safety timeout: if completely stalled for 15s, save what we have.
+    if (stalledMs > 15000) {
+      log("Accelerated buffering stalled for 15s; saving captured segments", 4);
+      finishAndRestore(true);
+    }
+  }, 400);
 }
