@@ -784,11 +784,263 @@
     return null;
   }
 
-  function buildTrackBlob(sbState) {
+  function writeUint32(bytes, offset, val) {
+    bytes[offset] = (val >>> 24) & 0xff;
+    bytes[offset + 1] = (val >>> 16) & 0xff;
+    bytes[offset + 2] = (val >>> 8) & 0xff;
+    bytes[offset + 3] = val & 0xff;
+  }
+
+  function iterateBoxes(bytes, start, end, cb) {
+    var pos = start;
+    while (pos + 8 <= end) {
+      var size = readUint32(bytes, pos);
+      var type = readBoxType(bytes, pos + 4);
+      var header = 8;
+      if (size === 1) {
+        if (pos + 16 > end) break;
+        size = readUint32(bytes, pos + 8) * 4294967296 + readUint32(bytes, pos + 12);
+        header = 16;
+      } else if (size === 0) {
+        size = end - pos;
+      }
+      if (size < header || pos + size > end) break;
+      cb(type, pos, pos + header, pos + size);
+      pos += size;
+    }
+  }
+
+  function wrapBox(type, children) {
+    var total = 8;
+    for (var i = 0; i < children.length; i++) total += children[i].length;
+    var out = new Uint8Array(total);
+    writeUint32(out, 0, total);
+    out[4] = type.charCodeAt(0);
+    out[5] = type.charCodeAt(1);
+    out[6] = type.charCodeAt(2);
+    out[7] = type.charCodeAt(3);
+    var pos = 8;
+    for (var j = 0; j < children.length; j++) {
+      out.set(children[j], pos);
+      pos += children[j].length;
+    }
+    return out;
+  }
+
+  function makeDefaultTrex(trackId) {
+    var out = new Uint8Array(32);
+    writeUint32(out, 0, 32);
+    out[4] = 116; // t
+    out[5] = 114; // r
+    out[6] = 101; // e
+    out[7] = 120; // x
+    // version/flags = 0 (bytes 8..11)
+    writeUint32(out, 12, trackId);
+    writeUint32(out, 16, 1); // default_sample_description_index = 1
+    return out;
+  }
+
+  function patchTrakIdAndReadTimescale(trakBytes, newTrackId) {
+    var copy = trakBytes.slice();
+    var timescale = 0;
+    iterateBoxes(copy, 8, copy.length, function (type, start, bodyStart, end) {
+      if (type === "tkhd") {
+        var ver = copy[bodyStart];
+        var idOff = ver === 1 ? bodyStart + 20 : bodyStart + 12;
+        if (idOff + 4 <= end) {
+          writeUint32(copy, idOff, newTrackId);
+        }
+      } else if (type === "mdia") {
+        iterateBoxes(copy, bodyStart, end, function (mType, mStart, mBody, mEnd) {
+          if (mType === "mdhd") {
+            var mVer = copy[mBody];
+            var tsOff = mVer === 1 ? mBody + 20 : mBody + 12;
+            if (tsOff + 4 <= mEnd) {
+              timescale = readUint32(copy, tsOff);
+            }
+          }
+        });
+      }
+    });
+    return { bytes: copy, timescale: timescale || 1000 };
+  }
+
+  function patchTrexTrackId(trexBytes, newTrackId) {
+    var copy = trexBytes.slice();
+    if (copy.length >= 16) {
+      writeUint32(copy, 12, newTrackId);
+    }
+    return copy;
+  }
+
+  function patchMvhdNextTrackId(mvhdBytes, minNextId) {
+    var copy = mvhdBytes.slice();
+    if (copy.length >= 16) {
+      var off = copy.length - 4;
+      var cur = readUint32(copy, off);
+      if (cur < minNextId) {
+        writeUint32(copy, off, minNextId);
+      }
+    }
+    return copy;
+  }
+
+  function parseTrackStream(chunks) {
+    var ftyp = null;
+    var moov = null;
+    var fragments = [];
+    var pendingMoof = null;
+
+    for (var i = 0; i < chunks.length; i++) {
+      var bytes = chunks[i];
+      iterateBoxes(bytes, 0, bytes.length, function (type, start, bodyStart, end) {
+        var slice = bytes.subarray(start, end);
+        if (type === "ftyp") {
+          ftyp = slice;
+        } else if (type === "moov") {
+          moov = slice;
+        } else if (type === "moof") {
+          pendingMoof = slice;
+        } else if (type === "mdat" && pendingMoof) {
+          fragments.push({ moof: pendingMoof, mdat: slice });
+          pendingMoof = null;
+        }
+      });
+    }
+    return { ftyp: ftyp, moov: moov, fragments: fragments };
+  }
+
+  function parseMoovChildren(moovBytes) {
+    var res = { mvhd: null, traks: [], mehd: null, trexes: [], others: [] };
+    iterateBoxes(moovBytes, 8, moovBytes.length, function (type, start, bodyStart, end) {
+      var slice = moovBytes.subarray(start, end);
+      if (type === "mvhd") {
+        res.mvhd = slice;
+      } else if (type === "trak") {
+        res.traks.push(slice);
+      } else if (type === "mvex") {
+        iterateBoxes(moovBytes, bodyStart, end, function (xType, xStart, xBody, xEnd) {
+          var xSlice = moovBytes.subarray(xStart, xEnd);
+          if (xType === "mehd") res.mehd = xSlice;
+          else if (xType === "trex") res.trexes.push(xSlice);
+        });
+      } else {
+        res.others.push(slice);
+      }
+    });
+    return res;
+  }
+
+  function patchMoofAndGetTfdt(moofBytes, newTrackId) {
+    var copy = moofBytes.slice();
+    var tfdt = null;
+    iterateBoxes(copy, 8, copy.length, function (type, start, bodyStart, end) {
+      if (type === "traf") {
+        iterateBoxes(copy, bodyStart, end, function (tType, tStart, tBody, tEnd) {
+          if (tType === "tfhd" && tBody + 8 <= tEnd) {
+            writeUint32(copy, tBody + 4, newTrackId);
+          } else if (tType === "tfdt" && tfdt === null && tBody + 8 <= tEnd) {
+            var ver = copy[tBody];
+            if (ver === 0) {
+              tfdt = readUint32(copy, tBody + 4);
+            } else if (ver === 1 && tBody + 12 <= tEnd) {
+              tfdt = readUint32(copy, tBody + 4) * 4294967296 + readUint32(copy, tBody + 8);
+            }
+          }
+        });
+      }
+    });
+    return { moof: copy, tfdt: tfdt };
+  }
+
+  function patchMoofSeqNum(moofBytes, seqNum) {
+    iterateBoxes(moofBytes, 8, moofBytes.length, function (type, start, bodyStart, end) {
+      if (type === "mfhd" && bodyStart + 8 <= end) {
+        writeUint32(moofBytes, bodyStart + 4, seqNum);
+      }
+    });
+  }
+
+  function muxFmp4Tracks(videoChunks, audioChunks) {
+    try {
+      var vStream = parseTrackStream(videoChunks);
+      var aStream = parseTrackStream(audioChunks);
+      if (!vStream.moov || !aStream.moov || !vStream.fragments.length || !aStream.fragments.length) {
+        return null;
+      }
+      var ftyp = vStream.ftyp || aStream.ftyp;
+      if (!ftyp) return null;
+
+      var vMoov = parseMoovChildren(vStream.moov);
+      var aMoov = parseMoovChildren(aStream.moov);
+      if (!vMoov.mvhd || !vMoov.traks.length || !aMoov.traks.length) {
+        return null;
+      }
+
+      var mvhd = patchMvhdNextTrackId(vMoov.mvhd, 3);
+      var vTrakInfo = patchTrakIdAndReadTimescale(vMoov.traks[0], 1);
+      var aTrakInfo = patchTrakIdAndReadTimescale(aMoov.traks[0], 2);
+
+      var mvexChildren = [];
+      if (vMoov.mehd) mvexChildren.push(vMoov.mehd);
+      mvexChildren.push(vMoov.trexes.length ? patchTrexTrackId(vMoov.trexes[0], 1) : makeDefaultTrex(1));
+      mvexChildren.push(aMoov.trexes.length ? patchTrexTrackId(aMoov.trexes[0], 2) : makeDefaultTrex(2));
+      var mergedMvex = wrapBox("mvex", mvexChildren);
+
+      var moovChildren = [mvhd, vTrakInfo.bytes, aTrakInfo.bytes, mergedMvex].concat(vMoov.others);
+      var mergedMoov = wrapBox("moov", moovChildren);
+
+      var allFrags = [];
+      var hasAllTfdt = true;
+      for (var i = 0; i < vStream.fragments.length; i++) {
+        var vf = patchMoofAndGetTfdt(vStream.fragments[i].moof, 1);
+        if (vf.tfdt === null) hasAllTfdt = false;
+        allFrags.push({
+          moof: vf.moof,
+          mdat: vStream.fragments[i].mdat,
+          timeSec: vf.tfdt !== null ? vf.tfdt / vTrakInfo.timescale : i,
+          trackOrder: 0,
+          idx: i
+        });
+      }
+      for (var j = 0; j < aStream.fragments.length; j++) {
+        var af = patchMoofAndGetTfdt(aStream.fragments[j].moof, 2);
+        if (af.tfdt === null) hasAllTfdt = false;
+        allFrags.push({
+          moof: af.moof,
+          mdat: aStream.fragments[j].mdat,
+          timeSec: af.tfdt !== null ? af.tfdt / aTrakInfo.timescale : j,
+          trackOrder: 1,
+          idx: j
+        });
+      }
+
+      if (hasAllTfdt) {
+        allFrags.sort(function (a, b) {
+          if (a.timeSec !== b.timeSec) return a.timeSec - b.timeSec;
+          if (a.trackOrder !== b.trackOrder) return a.trackOrder - b.trackOrder;
+          return a.idx - b.idx;
+        });
+      }
+
+      var blobParts = [ftyp, mergedMoov];
+      for (var k = 0; k < allFrags.length; k++) {
+        patchMoofSeqNum(allFrags[k].moof, k + 1);
+        blobParts.push(allFrags[k].moof);
+        blobParts.push(allFrags[k].mdat);
+      }
+
+      return new Blob(blobParts, { type: "video/mp4" });
+    } catch (e) {
+      log("fMP4 mux failed, falling back to separate tracks", e);
+      return null;
+    }
+  }
+
+  function getOrderedBytes(sbState) {
     var chunks = sbState.chunks;
-    if (!chunks.length) return null;
+    if (!chunks.length) return [];
     var isMp4 = sbState.mimeType.toLowerCase().indexOf("mp4") !== -1;
-    var orderedBytes = null;
 
     if (isMp4) {
       var inits = [];
@@ -811,17 +1063,21 @@
         var sortedMedia = Array.from(byTfdt.values()).sort(function (a, b) {
           return a.tfdt - b.tfdt;
         });
-        orderedBytes = [];
-        for (var k = 0; k < inits.length; k++) orderedBytes.push(inits[k].bytes);
-        for (var m = 0; m < sortedMedia.length; m++) orderedBytes.push(sortedMedia[m].bytes);
+        var ordered = [];
+        for (var k = 0; k < inits.length; k++) ordered.push(inits[k].bytes);
+        for (var m = 0; m < sortedMedia.length; m++) ordered.push(sortedMedia[m].bytes);
+        return ordered;
       }
     }
 
-    if (!orderedBytes) {
-      orderedBytes = chunks.map(function (c) {
-        return c.bytes;
-      });
-    }
+    return chunks.map(function (c) {
+      return c.bytes;
+    });
+  }
+
+  function buildTrackBlob(sbState) {
+    var orderedBytes = getOrderedBytes(sbState);
+    if (!orderedBytes.length) return null;
 
     var cleanMime = String(sbState.mimeType || "").split(";")[0].trim() || "application/octet-stream";
     var ext = mimeToExt(sbState.mimeType, orderedBytes[0]);
@@ -872,18 +1128,50 @@
     buildBlobs: function (video) {
       var msState = findMsStateForVideo(video);
       if (!msState) return null;
+      var readyState = "";
+      try {
+        readyState = String(msState.mediaSource.readyState || "");
+      } catch (e) {}
+
+      var activeBuffers = msState.buffers.filter(function (b) {
+        return b.chunks.length > 0;
+      });
+      if (!activeBuffers.length) return null;
+
+      // Auto-mux split video/mp4 + audio/mp4 (fMP4) into a single playable .mp4
+      var videoMp4 = activeBuffers.filter(function (b) {
+        return b.kind === "video" && b.mimeType.toLowerCase().indexOf("mp4") !== -1;
+      });
+      var audioMp4 = activeBuffers.filter(function (b) {
+        return b.kind === "audio" && b.mimeType.toLowerCase().indexOf("mp4") !== -1;
+      });
+      if (videoMp4.length === 1 && audioMp4.length === 1 && activeBuffers.length === 2) {
+        var muxedBlob = muxFmp4Tracks(getOrderedBytes(videoMp4[0]), getOrderedBytes(audioMp4[0]));
+        if (muxedBlob && muxedBlob.size > 0) {
+          log("muxed fMP4 video + audio into single .mp4:", muxedBlob.size, "bytes");
+          return {
+            tracks: [
+              {
+                kind: "video",
+                mimeType: "video/mp4",
+                ext: "mp4",
+                blob: muxedBlob,
+                totalBytes: muxedBlob.size
+              }
+            ],
+            readyState: readyState
+          };
+        }
+      }
+
       var tracks = [];
-      for (var i = 0; i < msState.buffers.length; i++) {
-        var t = buildTrackBlob(msState.buffers[i]);
+      for (var i = 0; i < activeBuffers.length; i++) {
+        var t = buildTrackBlob(activeBuffers[i]);
         if (t && t.totalBytes > 0) {
           tracks.push(t);
         }
       }
       if (!tracks.length) return null;
-      var readyState = "";
-      try {
-        readyState = String(msState.mediaSource.readyState || "");
-      } catch (e) {}
       return { tracks: tracks, readyState: readyState };
     },
     boostBuffer: function (targetSec) {
