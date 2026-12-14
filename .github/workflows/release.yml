@@ -74,11 +74,17 @@ jobs:
           mkdir -p build/unlisted-extension
           cp -r build/extension/* build/unlisted-extension/
 
-          # Update version in manifest.json to append -unlisted suffix to prevent AMO conflict
+          # Derive a valid 1-4 part unlisted version to prevent AMO conflict with listed version
           node -e '
             const fs = require("fs");
             const manifest = JSON.parse(fs.readFileSync("build/unlisted-extension/manifest.json"));
-            manifest.version = manifest.version + ".1";
+            const parts = String(manifest.version).split(".");
+            if (parts.length < 4) {
+              parts.push("1");
+            } else {
+              parts[3] = String(Number(parts[3]) * 100 + 1);
+            }
+            manifest.version = parts.slice(0, 4).join(".");
             fs.writeFileSync("build/unlisted-extension/manifest.json", JSON.stringify(manifest, null, 2));
           '
 
