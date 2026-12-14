@@ -13,6 +13,8 @@
   /* In case of pages using `white-space: pre-line` (eg Discord), don't render vsc's whitespace */
   white-space: normal;
   pointer-events: none !important;
+  position: relative;
+  z-index: 2147483647 !important;
 }
 
 /* Origin specific overrides */

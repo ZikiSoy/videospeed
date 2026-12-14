@@ -490,8 +490,17 @@ function defineVideoController() {
         break;
       case location.hostname == "tv.apple.com":
         this.parent.getRootNode().querySelector(".scrim").prepend(fragment);
+        break;
       default:
-        this.parent.insertBefore(fragment, this.parent.firstChild);
+        var playerRoot =
+          this.parent && typeof this.parent.closest === "function"
+            ? this.parent.closest(".mgp_container")
+            : null;
+        if (playerRoot) {
+          playerRoot.insertBefore(fragment, playerRoot.firstChild);
+        } else {
+          this.parent.insertBefore(fragment, this.parent.firstChild);
+        }
     }
     return wrapper;
   };
