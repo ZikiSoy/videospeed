@@ -1249,6 +1249,9 @@ function getVisibleText(el) {
     if (style && (style.display === "none" || style.visibility === "hidden")) {
       return "";
     }
+    if (el.offsetParent === null && (!style || style.position !== "fixed")) {
+      return "";
+    }
   } catch (e) {}
   return (el.textContent || "").replace(/\s+/g, " ").trim();
 }
@@ -1276,7 +1279,7 @@ function pickFirstSelectorText(doc, selectors, allowExcluded) {
 function extractTitleFromDocument(doc, video) {
   if (!doc) return "";
 
-  // 1. Explicit video-title elements on popular & generic video sites
+  // 1. High-precision video-title selectors
   var explicitVideoTitle = pickFirstSelectorText(
     doc,
     [
@@ -1284,13 +1287,8 @@ function extractTitleFromDocument(doc, video) {
       "ytd-watch-metadata h1 yt-formatted-string",
       "h1.ytd-video-primary-info-renderer",
       "h1.video-title",
-      '[class*="video-title"]',
-      '[class*="videoTitle"]',
-      '[class*="video_title"]',
-      '[class*="player-title"]',
-      '[class*="media-title"]',
-      '[data-testid*="video-title"]',
-      '[itemprop="name"]'
+      "h1.title .inlineFree",
+      "h1.title"
     ],
     false
   );
@@ -1322,13 +1320,15 @@ function extractTitleFromDocument(doc, video) {
     return docTitle;
   }
 
-  // 4. Webpage headings & subtitle elements (excluding nav/header/footer/captions)
+  // 4. Webpage headings & subtitle elements (excluding nav/header/footer/captions/hidden)
   var headingOrSubtitle = pickFirstSelectorText(
     doc,
     [
       "main h1",
       "article h1",
       "h1",
+      ".video-title",
+      '[data-testid*="video-title"]',
       '[class*="episode-title"]',
       '[class*="subtitle"]',
       '[class*="sub-title"]',
