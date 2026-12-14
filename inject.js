@@ -1271,6 +1271,7 @@ function extractTitleFromDocument(doc, video) {
   var explicitVideoTitle = pickFirstSelectorText(
     doc,
     [
+      "#videodetails .login_register_header",
       "ytd-watch-metadata h1 yt-formatted-string",
       "h1.ytd-video-primary-info-renderer",
       "h1.video-title",
