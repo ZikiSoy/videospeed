@@ -310,32 +310,6 @@
     Object.keys(LIBS).forEach(patchGlobal);
   }
 
-  // Catch libraries the moment the page assigns them (window.Hls = ...), before
-  // any player is created. Getter/setter are exported so the page can call them.
-  function trapGlobal(name) {
-    if (Object.getOwnPropertyDescriptor(pageWin, name)) return;
-    var value;
-    try {
-      Object.defineProperty(pageWin, name, {
-        configurable: true,
-        enumerable: true,
-        get: exportFunction(function () {
-          return value;
-        }, window),
-        set: exportFunction(function (v) {
-          value = v;
-          patchGlobal(name);
-          // Namespaces like `shaka` may be filled in after assignment.
-          setTimeout(function () {
-            patchGlobal(name);
-          }, 0);
-        }, window)
-      });
-    } catch (e) {
-      log("could not trap", name, e);
-    }
-  }
-
   // --- Settings ----------------------------------------------------------------
 
   var regStrip = /^[\r\t\f\v ]+|[\r\t\f\v ]+$/gm;
@@ -658,6 +632,7 @@
                 blobUrlMap.delete(oldestKey);
               }
               log("tracked MediaSource blob URL:", urlStr);
+              patchAll();
             }
           } catch (e) {
             log("createObjectURL hook error", e);
@@ -925,7 +900,6 @@
   };
 
   patchMse();
-  Object.keys(LIBS).forEach(trapGlobal);
   patchAll();
   loadSettings();
 
@@ -936,8 +910,18 @@
     }
   });
 
-  // Fallback for libraries our setter trap missed (e.g. a top-level
-  // `function videojs(){}` declaration replaces the accessor).
+  // Patch streaming libraries as soon as their <script> finishes loading
+  // without defining empty properties on window (which breaks loaders that
+  // check `"Hls" in window` before injecting hls.js).
+  document.addEventListener(
+    "load",
+    function (e) {
+      if (e && e.target && e.target.tagName === "SCRIPT") {
+        patchAll();
+      }
+    },
+    true
+  );
   document.addEventListener("loadstart", patchAll, true);
   document.addEventListener("DOMContentLoaded", patchAll);
   window.addEventListener("load", patchAll);
