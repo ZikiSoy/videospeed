@@ -1,267 +1,307 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
-    <title>Video Speed Controller: Options (Debug)</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Speedy Video Control — Options</title>
     <link rel="stylesheet" href="options.css" />
     <script src="options.js"></script>
   </head>
   <body>
-    <header>
-      <h1>Video Speed Controller (Ziki)</h1>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon48.png" alt="" />
+          <div>
+            <h1>Speedy Video Control</h1>
+            <p class="subtitle">Playback speed, buffer control, and video downloads</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div id="status" role="status" aria-live="polite"></div>
+          <button id="restore" type="button" class="btn-secondary">Restore Defaults</button>
+          <button id="save" type="button" class="btn-primary">Save Changes</button>
+        </div>
+      </div>
     </header>
 
-    <section id="customs">
-      <h3>Shortcuts</h3>
-      <div class="row customs" id="display">
-        <select class="customDo">
-          <option value="display">Show/hide controller</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (0.10)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="slower">
-        <select class="customDo">
-          <option value="slower">Decrease speed</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (0.10)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="faster">
-        <select class="customDo">
-          <option value="faster">Increase speed</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (0.10)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="rewind">
-        <select class="customDo">
-          <option value="rewind">Rewind</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (10)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="advance">
-        <select class="customDo">
-          <option value="advance">Advance</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (10)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="reset">
-        <select class="customDo">
-          <option value="reset">Reset speed</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input
-          class="customValue"
-          type="text"
-          placeholder="value (1.00)"
-          disabled
-        />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="fast">
-        <select class="customDo">
-          <option value="fast">Preferred speed</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input class="customValue" type="text" placeholder="value (1.80)" />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="resetRatio">
-        <select class="customDo">
-          <option value="resetRatio">Reset video ratio</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input
-          class="customValue"
-          type="text"
-          placeholder="value (0)"
-          disabled
-        />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
-      <div class="row customs" id="pause">
-        <select class="customDo">
-          <option value="pause">Pause/resume</option>
-        </select>
-        <input
-          class="customKey"
-          type="text"
-          value=""
-          placeholder="press a key"
-        />
-        <input
-          class="customValue"
-          type="text"
-          placeholder="value (0)"
-          disabled
-        />
-        <label class="forceLabel">Website keys</label>
-        <select class="customForce">
-          <option value="false">Let website shortcuts also run</option>
-          <option value="true">Block website shortcuts</option>
-        </select>
-      </div>
+    <main class="container">
+      <!-- Keyboard Shortcuts -->
+      <section class="card" id="customs">
+        <div class="card-header">
+          <div>
+            <h2>Keyboard Shortcuts</h2>
+            <p class="card-desc">Click any key box and press a key to rebind. Press Esc to clear.</p>
+          </div>
+        </div>
 
-      <button id="add">Add New</button>
-    </section>
+        <div class="shortcuts-head" aria-hidden="true">
+          <span>Action</span>
+          <span>Key</span>
+          <span>Value</span>
+          <span>Website keys</span>
+        </div>
 
-    <section>
-      <h3>Other</h3>
-      <div class="row">
-        <label for="enabled">Enable</label>
-        <input id="enabled" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="debugLogging">Enable debug logging</label>
-        <input id="debugLogging" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="startHidden">Hide controller by default</label>
-        <input id="startHidden" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="rememberSpeed">Remember playback speed</label>
-        <input id="rememberSpeed" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="forceLastSavedSpeed">Force last saved speed<br />
-        <em>Useful for video players that override the speeds set by VideoSpeed</em></label>
-        <input id="forceLastSavedSpeed" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="audioBoolean">Work on audio</label>
-        <input id="audioBoolean" type="checkbox" />
-      </div>
-      <div class="row">
-        <label for="controllerOpacity">Controller opacity</label>
-        <input id="controllerOpacity" type="text" value="" />
-      </div>
-      <div class="row">
-        <label for="videoCacheTime">Video buffer cache time (minutes)<br />
-        <em>Forward buffer target for hls.js, dash.js, Shaka and Video.js players (default: 10, 0 = leave the site&#39;s setting). Not every site can be affected.</em></label>
-        <input id="videoCacheTime" type="number" min="0" max="120" step="1" value="10" />
-      </div>
-      <div class="row">
-        <label for="downloadThreads">Download threads<br />
-        <em>Concurrent Range download connections for direct videos and DASH streams (default: 4, 1 = single-threaded, 4-8 recommended).</em></label>
-        <input id="downloadThreads" type="number" min="1" max="16" step="1" value="4" />
-      </div>
-      <div class="row">
-        <label for="opfsDownload">Use OPFS disk staging for large downloads (Experimental)<br />
-        <em>Writes downloaded chunks and MSE captures to temporary disk storage instead of RAM to support multi-GB videos. Disable to use in-memory mode.</em></label>
-        <input id="opfsDownload" type="checkbox" checked />
-      </div>
-      <div class="row">
-        <label for="blacklist"
-          >Sites on which extension is disabled<br />
-          (one per line)<br />
-          <br />
-          <em>
-            <a href="https://www.regexpal.com/">Regex</a> is supported.<br />
-            Be sure it is in "//g" format.<br />
-            ie: /(.+)youtube\.com(\/*)$/gi
-          </em>
-        </label>
-        <textarea id="blacklist" rows="10" cols="50"></textarea>
-      </div>
-    </section>
+        <div class="row customs" id="display">
+          <select class="customDo">
+            <option value="display">Show/hide controller</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="0" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
 
-    <button id="save">Save</button>
-    <button id="restore">Restore Defaults</button>
+        <div class="row customs" id="slower">
+          <select class="customDo">
+            <option value="slower">Decrease speed</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="0.10" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
 
-    <div id="status"></div>
+        <div class="row customs" id="faster">
+          <select class="customDo">
+            <option value="faster">Increase speed</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="0.10" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
 
-    <div id="faq">
-      <hr />
+        <div class="row customs" id="rewind">
+          <select class="customDo">
+            <option value="rewind">Rewind</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="10" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
 
-      <h4>Extension controls not appearing?</h4>
-      <p>
-        This extension is only compatible with HTML5 audio and video. If you don't
-        see the controls showing up, chances are you are viewing a Flash content.
-        If you want to confirm, try right-clicking on the content and inspect the
-        menu: if it mentions flash, then that's the issue. That said, <b>most sites
-        will fallback to HTML5</b> if they detect that Flash is not available. You
-        can try manually disabling Flash from the browser.
-      </p>
-    </div>
+        <div class="row customs" id="advance">
+          <select class="customDo">
+            <option value="advance">Advance</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="10" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
+
+        <div class="row customs" id="reset">
+          <select class="customDo">
+            <option value="reset">Reset speed</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="1.00" disabled />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
+
+        <div class="row customs" id="fast">
+          <select class="customDo">
+            <option value="fast">Preferred speed</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="1.80" />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
+
+        <div class="row customs" id="resetRatio">
+          <select class="customDo">
+            <option value="resetRatio">Reset video ratio</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="0" disabled />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
+
+        <div class="row customs" id="pause">
+          <select class="customDo">
+            <option value="pause">Pause/resume</option>
+          </select>
+          <input class="customKey" type="text" value="" placeholder="press a key" />
+          <input class="customValue" type="text" placeholder="0" disabled />
+          <label class="forceLabel">Website keys</label>
+          <select class="customForce">
+            <option value="false">Let website shortcuts also run</option>
+            <option value="true">Block website shortcuts</option>
+          </select>
+        </div>
+
+        <div class="card-footer">
+          <button id="add" type="button" class="btn-secondary">+ Add Shortcut</button>
+        </div>
+      </section>
+
+      <!-- Playback & Controller -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Playback &amp; Controller</h2>
+            <p class="card-desc">Control how the overlay behaves across video and audio elements.</p>
+          </div>
+        </div>
+
+        <div class="setting-list">
+          <div class="row setting-row">
+            <label for="enabled">
+              <span class="setting-title">Enable extension</span>
+              <span class="setting-help">Master toggle for controller overlay and keyboard shortcuts.</span>
+            </label>
+            <input id="enabled" type="checkbox" class="toggle" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="startHidden">
+              <span class="setting-title">Hide controller by default</span>
+              <span class="setting-help">Keep the on-video badge hidden until you toggle it or adjust speed.</span>
+            </label>
+            <input id="startHidden" type="checkbox" class="toggle" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="rememberSpeed">
+              <span class="setting-title">Remember playback speed</span>
+              <span class="setting-help">Apply your last used speed automatically to new videos.</span>
+            </label>
+            <input id="rememberSpeed" type="checkbox" class="toggle" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="forceLastSavedSpeed">
+              <span class="setting-title">Force last saved speed</span>
+              <span class="setting-help">Useful for video players that override speeds set by VideoSpeed.</span>
+            </label>
+            <input id="forceLastSavedSpeed" type="checkbox" class="toggle" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="audioBoolean">
+              <span class="setting-title">Work on audio</span>
+              <span class="setting-help">Attach the controller to HTML5 &lt;audio&gt; elements as well.</span>
+            </label>
+            <input id="audioBoolean" type="checkbox" class="toggle" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="controllerOpacity">
+              <span class="setting-title">Controller opacity</span>
+              <span class="setting-help">Idle transparency of the overlay pill (0.0 to 1.0, default 0.3).</span>
+            </label>
+            <input id="controllerOpacity" type="text" value="" class="input-compact" />
+          </div>
+        </div>
+      </section>
+
+      <!-- Buffering & Downloads -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Buffering &amp; Downloads</h2>
+            <p class="card-desc">Tune read-ahead buffering and video download performance.</p>
+          </div>
+        </div>
+
+        <div class="setting-list">
+          <div class="row setting-row">
+            <label for="videoCacheTime">
+              <span class="setting-title">Video buffer cache time (minutes)</span>
+              <span class="setting-help">Forward buffer target for hls.js, dash.js, Shaka, and Video.js (default: 10, 0 = site default).</span>
+            </label>
+            <input id="videoCacheTime" type="number" min="0" max="120" step="1" value="10" class="input-compact" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="downloadThreads">
+              <span class="setting-title">Download threads</span>
+              <span class="setting-help">Concurrent Range connections for direct videos and DASH streams (1 = single-threaded, 4–8 recommended).</span>
+            </label>
+            <input id="downloadThreads" type="number" min="1" max="16" step="1" value="4" class="input-compact" />
+          </div>
+
+          <div class="row setting-row">
+            <label for="opfsDownload">
+              <span class="setting-title">
+                OPFS disk staging for large downloads
+                <span class="badge">Experimental</span>
+              </span>
+              <span class="setting-help">Streams chunks and MSE captures to temporary disk storage instead of RAM to support multi-GB videos. Disable to use in-memory mode.</span>
+            </label>
+            <input id="opfsDownload" type="checkbox" class="toggle" checked />
+          </div>
+        </div>
+      </section>
+
+      <!-- Site Blacklist & Diagnostics -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Blacklist &amp; Diagnostics</h2>
+            <p class="card-desc">Disable the extension on specific sites or enable verbose console logs.</p>
+          </div>
+        </div>
+
+        <div class="setting-list">
+          <div class="row setting-row setting-row-stack">
+            <label for="blacklist">
+              <span class="setting-title">Sites where extension is disabled</span>
+              <span class="setting-help">
+                One pattern per line. Regex is supported in <code>//g</code> format (e.g. <code>/(.+)youtube\.com(\/*)$/gi</code>).
+              </span>
+            </label>
+            <textarea id="blacklist" rows="7"></textarea>
+          </div>
+
+          <div class="row setting-row">
+            <label for="debugLogging">
+              <span class="setting-title">Enable debug logging</span>
+              <span class="setting-help">Print detailed controller, buffer, and download diagnostics to the browser console.</span>
+            </label>
+            <input id="debugLogging" type="checkbox" class="toggle" />
+          </div>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <details class="card faq-card" id="faq">
+        <summary>Extension controls not appearing?</summary>
+        <p>
+          This extension works with HTML5 <code>&lt;video&gt;</code> and <code>&lt;audio&gt;</code> elements.
+          If controls do not appear on a page, check whether the site is listed in the blacklist above,
+          or whether the player is rendered inside a restricted frame.
+        </p>
+      </details>
+    </main>
   </body>
 </html>
