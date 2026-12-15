@@ -361,15 +361,32 @@ function defineVideoController() {
       setSpeed(event.target, storedSpeed);
     };
 
+    var syncSourceClass = () => {
+      if (!this.div) return;
+      if (!target.src && !target.currentSrc && target.readyState === 0) {
+        this.div.classList.add("vsc-nosource");
+      } else {
+        this.div.classList.remove("vsc-nosource");
+      }
+    };
+    this.handleSourceSync = syncSourceClass;
+
     target.addEventListener(
       "play",
-      (this.handlePlay = mediaEventAction.bind(this))
+      (this.handlePlay = function (event) {
+        syncSourceClass();
+        mediaEventAction.call(this, event);
+      }.bind(this))
     );
 
     target.addEventListener(
       "seeked",
       (this.handleSeek = mediaEventAction.bind(this))
     );
+
+    target.addEventListener("loadstart", this.handleSourceSync);
+    target.addEventListener("loadedmetadata", this.handleSourceSync);
+    target.addEventListener("canplay", this.handleSourceSync);
 
     var observer = new MutationObserver((mutations) => {
       mutations.forEach((mutation) => {
@@ -379,12 +396,7 @@ function defineVideoController() {
             mutation.attributeName === "currentSrc")
         ) {
           log("mutation of A/V element", 5);
-          var controller = this.div;
-          if (!mutation.target.src && !mutation.target.currentSrc) {
-            controller.classList.add("vsc-nosource");
-          } else {
-            controller.classList.remove("vsc-nosource");
-          }
+          syncSourceClass();
         }
       });
     });
@@ -399,7 +411,12 @@ function defineVideoController() {
     }
     this.div.remove();
     this.video.removeEventListener("play", this.handlePlay);
-    this.video.removeEventListener("seek", this.handleSeek);
+    this.video.removeEventListener("seeked", this.handleSeek);
+    if (this.handleSourceSync) {
+      this.video.removeEventListener("loadstart", this.handleSourceSync);
+      this.video.removeEventListener("loadedmetadata", this.handleSourceSync);
+      this.video.removeEventListener("canplay", this.handleSourceSync);
+    }
     delete this.video.vsc;
     let idx = tc.mediaElements.indexOf(this.video);
     if (idx != -1) {
