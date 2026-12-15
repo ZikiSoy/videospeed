@@ -1495,7 +1495,7 @@ function triggerBlobDownload(blob, filename) {
   a.remove();
   setTimeout(function () {
     URL.revokeObjectURL(url);
-  }, 60000);
+  }, 180000);
 }
 
 function triggerUrlDownloadFallback(url, filename) {
@@ -1697,6 +1697,32 @@ function parseContentRangeTotalSize(headerVal) {
   return m ? Number(m[1]) || 0 : 0;
 }
 
+function smartFetch(url, extraOpts) {
+  var base = Object.assign({}, extraOpts || {});
+  if (!base.credentials) {
+    // Use "same-origin" first so cross-origin CDNs with Access-Control-Allow-Origin: *
+    // (standard for HLS/DASH CDNs) do NOT fail with CORS NetworkError.
+    base.credentials = "same-origin";
+  }
+  return fetch(url, base).then(
+    function (resp) {
+      if ((resp.status === 401 || resp.status === 403) && base.credentials !== "include") {
+        var retryOpts = Object.assign({}, base, { credentials: "include" });
+        return fetch(url, retryOpts).catch(function () {
+          return resp;
+        });
+      }
+      return resp;
+    },
+    function (err) {
+      if (base.signal && base.signal.aborted) {
+        throw new Error("Aborted");
+      }
+      throw new Error(String(err));
+    }
+  );
+}
+
 function probeRangeSupport(url, signal, knownTotalSize) {
   var probeEnd = 65535;
   var timeoutCtrl = typeof AbortController === "function" ? new AbortController() : null;
@@ -1726,12 +1752,11 @@ function probeRangeSupport(url, signal, knownTotalSize) {
   }
   var effSignal = timeoutCtrl ? timeoutCtrl.signal : signal;
   var opts = {
-    credentials: "include",
     headers: { Range: "bytes=0-" + probeEnd }
   };
   if (effSignal) opts.signal = effSignal;
 
-  return fetch(url, opts)
+  return smartFetch(url, opts)
     .then(function (resp) {
       if (tid) clearTimeout(tid);
       if (resp.status !== 206) {
@@ -1754,9 +1779,9 @@ function probeRangeSupport(url, signal, knownTotalSize) {
           };
         }
         // Fallback: try HEAD for Content-Length if Content-Range was hidden by CORS
-        var headOpts = { method: "HEAD", credentials: "include" };
+        var headOpts = { method: "HEAD" };
         if (effSignal) headOpts.signal = effSignal;
-        return fetch(url, headOpts)
+        return smartFetch(url, headOpts)
           .then(function (hResp) {
             var len = Number(hResp.headers.get("content-length")) || 0;
             if (len > 0) {
@@ -1782,12 +1807,11 @@ function probeRangeSupport(url, signal, knownTotalSize) {
 
 function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, attempt) {
   var opts = {
-    credentials: "include",
     headers: { Range: "bytes=" + start + "-" + end }
   };
   if (signal) opts.signal = signal;
 
-  return fetch(url, opts)
+  return smartFetch(url, opts)
     .then(function (resp) {
       if (resp.status !== 206 && resp.status !== 200) {
         throw new Error("Range HTTP " + resp.status);
@@ -2027,10 +2051,10 @@ function downloadDirectVideo(video, src) {
   setDownloadButtonState(video, "active", "0%", "Downloading video... Click to cancel");
 
   function runSingleThreadFetch(title) {
-    var fetchOpts = { credentials: "include" };
+    var fetchOpts = {};
     if (signal) fetchOpts.signal = signal;
 
-    return fetch(src, fetchOpts).then(function (response) {
+    return smartFetch(src, fetchOpts).then(function (response) {
       if (!response.ok) {
         throw new Error("HTTP " + response.status);
       }
@@ -2606,7 +2630,7 @@ function parseM3u8Playlist(text, baseUrl) {
 }
 
 function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
-  var opts = { credentials: "include" };
+  var opts = {};
   if (signal) opts.signal = signal;
   if (seg.byteRange) {
     opts.headers = { Range: "bytes=" + seg.byteRange.start + "-" + seg.byteRange.end };
@@ -2614,9 +2638,9 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
 
   function getCryptoKey(uri) {
     if (keyCache.has(uri)) return keyCache.get(uri);
-    var kOpts = { credentials: "include" };
+    var kOpts = {};
     if (signal) kOpts.signal = signal;
-    var p = fetch(uri, kOpts)
+    var p = smartFetch(uri, kOpts)
       .then(function (r) {
         if (!r.ok) throw new Error("Key HTTP " + r.status);
         return r.arrayBuffer();
@@ -2628,7 +2652,7 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
     return p;
   }
 
-  return fetch(seg.url, opts)
+  return smartFetch(seg.url, opts)
     .then(function (resp) {
       if (!resp.ok) throw new Error("Segment HTTP " + resp.status);
       return resp.arrayBuffer();
@@ -2700,9 +2724,9 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
 
   function loadPlaylistText(item) {
     if (item.text) return Promise.resolve({ url: item.url, text: item.text });
-    var opts = { credentials: "include" };
+    var opts = {};
     if (signal) opts.signal = signal;
-    return fetch(item.url, opts).then(function (r) {
+    return smartFetch(item.url, opts).then(function (r) {
       if (!r.ok) throw new Error("Playlist HTTP " + r.status);
       return r.text().then(function (t) {
         return { url: r.url || item.url, text: t };

@@ -1432,6 +1432,8 @@
   function finalizeOpfsMseWriter(sbState) {
     var opfs = sbState.opfs;
     if (!opfs || opfs.failed) return Promise.resolve(null);
+    // Detach from sbState so a subsequent stopRecording() does not delete the finalized output file!
+    sbState.opfs = null;
     return opfs.chain.then(function () {
       if (opfs.failed || !opfs.writable || !opfs.handle) return null;
       var w = opfs.writable;
@@ -1447,6 +1449,7 @@
         })
         .catch(function (e) {
           log("OPFS finalize failed:", e);
+          removeOpfsFile(opfs.name);
           return null;
         });
     });
