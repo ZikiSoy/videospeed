@@ -1350,10 +1350,16 @@
       .catch(function () {});
   }
 
+  function isBlobLike(x) {
+    return Boolean(
+      x && typeof x === "object" && typeof x.slice === "function" && typeof x.size === "number"
+    );
+  }
+
   function opfsWrite(writable, data, position) {
-    // Convert Uint8Array to Blob and use seek() + write(Blob) instead of a plain
-    // options dictionary so Firefox Xray never throws "Permission denied to access property 'data'".
-    var payload = data instanceof Blob ? data : new Blob([data]);
+    // Duck-type Blob/File (avoids cross-compartment `instanceof Blob` Xray error),
+    // and use seek() + write(Blob) instead of a plain options dictionary.
+    var payload = isBlobLike(data) ? data : new Blob([data]);
     if (typeof position === "number") {
       return writable.seek(position).then(function () {
         return writable.write(payload);
@@ -1472,7 +1478,8 @@
         .slice(pos, headEnd)
         .arrayBuffer()
         .then(function (ab) {
-          var h = new Uint8Array(ab);
+          var h = copyBytes(ab);
+          if (!h || h.length < 8) return { ftyp: ftyp, moov: moov, fragments: fragments };
           var size = readUint32(h, 0);
           var type = readBoxType(h, 4);
           var header = 8;
@@ -1492,7 +1499,7 @@
               .slice(pos, nextPos)
               .arrayBuffer()
               .then(function (b) {
-                ftyp = new Uint8Array(b);
+                ftyp = copyBytes(b);
                 return step(nextPos);
               });
           }
@@ -1501,7 +1508,7 @@
               .slice(pos, nextPos)
               .arrayBuffer()
               .then(function (b) {
-                moov = new Uint8Array(b);
+                moov = copyBytes(b);
                 return step(nextPos);
               });
           }
@@ -1573,8 +1580,8 @@
               .slice(f.moofOffset, f.moofOffset + f.moofSize)
               .arrayBuffer()
               .then(function (ab) {
-                var moofBytes = new Uint8Array(ab);
-                var tfdt = findTfdtInMoof(moofBytes, 8, moofBytes.length);
+                var moofBytes = copyBytes(ab);
+                var tfdt = moofBytes ? findTfdtInMoof(moofBytes, 8, moofBytes.length) : null;
                 allFrags.push({
                   file: file,
                   trackId: trackId,
@@ -1625,7 +1632,7 @@
                 .slice(frag.moofOffset, frag.moofOffset + frag.moofSize)
                 .arrayBuffer()
                 .then(function (ab) {
-                  var patched = patchMoofAndGetTfdt(new Uint8Array(ab), frag.trackId).moof;
+                  var patched = patchMoofAndGetTfdt(copyBytes(ab), frag.trackId).moof;
                   patchMoofSeqNum(patched, seqNum);
                   return opfsWrite(out.writable, patched);
                 })
