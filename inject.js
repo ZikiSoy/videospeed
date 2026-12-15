@@ -1691,53 +1691,85 @@ function parseContentRangeTotalSize(headerVal) {
 
 function probeRangeSupport(url, signal, knownTotalSize) {
   var probeEnd = 65535;
+  var timeoutCtrl = typeof AbortController === "function" ? new AbortController() : null;
+  var tid = null;
+  if (timeoutCtrl) {
+    tid = setTimeout(function () {
+      try {
+        timeoutCtrl.abort();
+      } catch (e) {}
+    }, 5000);
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(tid);
+        return Promise.reject(new Error("Aborted"));
+      }
+      signal.addEventListener(
+        "abort",
+        function () {
+          clearTimeout(tid);
+          try {
+            timeoutCtrl.abort();
+          } catch (e) {}
+        },
+        { once: true }
+      );
+    }
+  }
+  var effSignal = timeoutCtrl ? timeoutCtrl.signal : signal;
   var opts = {
     credentials: "include",
     headers: { Range: "bytes=0-" + probeEnd }
   };
-  if (signal) opts.signal = signal;
+  if (effSignal) opts.signal = effSignal;
 
-  return fetch(url, opts).then(function (resp) {
-    if (resp.status !== 206) {
-      return { supported: false, status: resp.status };
-    }
-    var contentType = resp.headers.get("content-type") || "";
-    var totalSize =
-      parseContentRangeTotalSize(resp.headers.get("content-range")) ||
-      Number(knownTotalSize) ||
-      0;
-
-    return resp.arrayBuffer().then(function (ab) {
-      var firstBytes = new Uint8Array(ab);
-      if (totalSize > 0) {
-        return {
-          supported: true,
-          totalSize: totalSize,
-          contentType: contentType,
-          firstBytes: firstBytes
-        };
+  return fetch(url, opts)
+    .then(function (resp) {
+      if (tid) clearTimeout(tid);
+      if (resp.status !== 206) {
+        return { supported: false, status: resp.status };
       }
-      // Fallback: try HEAD for Content-Length if Content-Range was hidden by CORS
-      var headOpts = { method: "HEAD", credentials: "include" };
-      if (signal) headOpts.signal = signal;
-      return fetch(url, headOpts)
-        .then(function (hResp) {
-          var len = Number(hResp.headers.get("content-length")) || 0;
-          if (len > 0) {
-            return {
-              supported: true,
-              totalSize: len,
-              contentType: contentType || hResp.headers.get("content-type") || "",
-              firstBytes: firstBytes
-            };
-          }
-          return { supported: false };
-        })
-        .catch(function () {
-          return { supported: false };
-        });
+      var contentType = resp.headers.get("content-type") || "";
+      var totalSize =
+        parseContentRangeTotalSize(resp.headers.get("content-range")) ||
+        Number(knownTotalSize) ||
+        0;
+
+      return resp.arrayBuffer().then(function (ab) {
+        var firstBytes = new Uint8Array(ab);
+        if (totalSize > 0) {
+          return {
+            supported: true,
+            totalSize: totalSize,
+            contentType: contentType,
+            firstBytes: firstBytes
+          };
+        }
+        // Fallback: try HEAD for Content-Length if Content-Range was hidden by CORS
+        var headOpts = { method: "HEAD", credentials: "include" };
+        if (effSignal) headOpts.signal = effSignal;
+        return fetch(url, headOpts)
+          .then(function (hResp) {
+            var len = Number(hResp.headers.get("content-length")) || 0;
+            if (len > 0) {
+              return {
+                supported: true,
+                totalSize: len,
+                contentType: contentType || hResp.headers.get("content-type") || "",
+                firstBytes: firstBytes
+              };
+            }
+            return { supported: false };
+          })
+          .catch(function () {
+            return { supported: false };
+          });
+      });
+    })
+    .catch(function (err) {
+      if (tid) clearTimeout(tid);
+      throw err;
     });
-  });
 }
 
 function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, attempt) {
@@ -2233,11 +2265,34 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
     }
 
     var needAudio = info.trackCount > 1;
-    if (!videoTrack || (needAudio && !audioTrack)) {
+    // Guard against matching a tiny single HLS fMP4 segment instead of a full single-file DASH track
+    var minVideoBytes = isFinite(video.duration) && video.duration > 30 ? 512 * 1024 : 0;
+    if (
+      !videoTrack ||
+      videoTrack.totalSize < minVideoBytes ||
+      (needAudio && !audioTrack)
+    ) {
+      log(
+        "DASH probe did not find full single-file tracks (video=" +
+          Boolean(videoTrack) +
+          ", audio=" +
+          Boolean(audioTrack) +
+          ")",
+        4
+      );
       video.vsc.downloadJob = null;
       onFallback();
       return;
     }
+    log(
+      "DASH tracks ready: video=" +
+        videoTrack.totalSize +
+        "B, audio=" +
+        (audioTrack ? audioTrack.totalSize : 0) +
+        "B, threads=" +
+        threads,
+      4
+    );
 
     var grandTotal = videoTrack.totalSize + (audioTrack ? audioTrack.totalSize : 0);
     var received = 0;
@@ -2375,13 +2430,17 @@ function downloadVideo(video) {
   var capture = window.__vscCapture;
   var info = capture ? capture.getCaptureInfo(video) : null;
 
+  log("downloadVideo: src=" + src + ", hasMediaSource=" + Boolean(info && info.hasMediaSource) + ", tracks=" + (info ? info.trackCount : 0), 4);
+
   // 1. Direct progressive video (non-blob URL without MSE)
   if (src && src.indexOf("blob:") !== 0 && (!info || !info.hasMediaSource)) {
+    log("downloadVideo: taking direct progressive path", 4);
     downloadDirectVideo(video, src);
     return;
   }
 
   if (!capture || !info || !info.hasMediaSource) {
+    log("downloadVideo: no MediaSource detected", 4);
     flashDownloadResult(video, "!", "No video stream detected yet");
     return;
   }
@@ -2391,6 +2450,7 @@ function downloadVideo(video) {
   // 3. Fallback for HLS / generic MSE: start on-demand recording from 0s, accelerate
   //    buffering, save, and immediately free all captured chunks from RAM.
   tryDownloadDashMultiThreaded(video, info, function () {
+    log("downloadVideo: falling back to on-demand MSE recording", 4);
     startMseAcceleratedBuffering(video);
   });
 }
@@ -2521,9 +2581,16 @@ function startMseAcceleratedBuffering(video) {
       );
       var farFromGap = Math.abs(video.currentTime - targetTime) > 2.0;
 
-      if (farFromGap && (stalledMs > 700 || (now - lastSeekAt > 1500 && curCov.firstGap.start - video.currentTime > 12))) {
+      if (
+        (farFromGap &&
+          (stalledMs > 700 ||
+            (now - lastSeekAt > 1500 && curCov.firstGap.start - video.currentTime > 12))) ||
+        (curInfo.totalBytes === 0 && stalledMs > 1500 && now - lastSeekAt > 2000)
+      ) {
         try {
-          video.currentTime = targetTime;
+          // If already near targetTime and still 0 bytes, nudge slightly so HLS/MSE triggers a fresh seek
+          video.currentTime =
+            !farFromGap && curInfo.totalBytes === 0 ? Math.min(targetTime + 0.1, curDuration) : targetTime;
           lastSeekAt = now;
         } catch (e) {}
       }

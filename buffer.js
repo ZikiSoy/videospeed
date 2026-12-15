@@ -1188,7 +1188,7 @@
     // When both video and audio buffers exist, require BOTH to be buffered
     // (intersection of ranges) so audio is never cut off early.
     var active = msState.buffers.filter(function (b) {
-      return (b.kind === "video" || b.kind === "audio") && b.chunks.length > 0;
+      return (b.kind === "video" || b.kind === "audio") && b.totalBytes > 0;
     });
     if (!active.length) {
       active = msState.buffers.filter(function (b) {
