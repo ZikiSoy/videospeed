@@ -1260,10 +1260,225 @@
       state.boostTargetSec = 0;
       players.forEach(applyOne);
     },
+    getDashRangeUrls: function () {
+      var list = Array.from(rangeMediaUrls.values());
+      list.sort(function (a, b) {
+        return b.lastSeenAt - a.lastSeenAt;
+      });
+      return list;
+    },
+    detectMp4TrackKind: detectMp4TrackKind,
+    muxFmp4Chunks: muxFmp4Tracks,
     mimeToExt: mimeToExt
   };
 
+  // --- Passive DASH/Range media URL observer ---------------------------------
+
+  var rangeMediaUrls = new Map(); // url -> { url, totalSize, contentType, lastSeenAt }
+  var xhrMetaMap = new WeakMap();
+
+  function parseContentRangeTotal(headerVal) {
+    if (!headerVal) return 0;
+    var m = String(headerVal).match(/bytes\s+\d+-\d+\/(\d+)/i);
+    return m ? Number(m[1]) || 0 : 0;
+  }
+
+  function isLikelyRangeMediaUrl(url, contentType, totalSize) {
+    if (!url || url.indexOf("http") !== 0) return false;
+    var ct = String(contentType || "").toLowerCase();
+    if (ct.indexOf("video/") === 0 || ct.indexOf("audio/") === 0) return true;
+    if (/\.(m4s|mp4|m4a|m4v|webm)(\?|$)/i.test(url)) return true;
+    if (totalSize >= 256 * 1024 && (ct === "" || ct.indexOf("octet-stream") !== -1)) {
+      return true;
+    }
+    return false;
+  }
+
+  function recordRangeMedia(url, contentType, totalSize) {
+    try {
+      var absUrl = new URL(url, location.href).href;
+      if (!isLikelyRangeMediaUrl(absUrl, contentType, totalSize)) return;
+      var prev = rangeMediaUrls.get(absUrl);
+      rangeMediaUrls.set(absUrl, {
+        url: absUrl,
+        totalSize: Math.max(totalSize || 0, prev ? prev.totalSize : 0),
+        contentType: contentType || (prev ? prev.contentType : ""),
+        lastSeenAt: Date.now()
+      });
+      if (rangeMediaUrls.size > 30) {
+        var oldestKey = rangeMediaUrls.keys().next().value;
+        rangeMediaUrls.delete(oldestKey);
+      }
+      log("tracked Range media URL:", absUrl, "totalSize=", totalSize);
+    } catch (e) {}
+  }
+
+  function hasRangeHeader(headers) {
+    if (!headers) return false;
+    try {
+      if (typeof headers.has === "function") {
+        return Boolean(headers.has("range") || headers.has("Range"));
+      }
+      if (Array.isArray(headers)) {
+        return headers.some(function (pair) {
+          return pair && String(pair[0]).toLowerCase() === "range";
+        });
+      }
+      var keys = Object.keys(headers);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].toLowerCase() === "range") return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function detectMp4TrackKind(bytes) {
+    if (!bytes || bytes.length < 16) return "unknown";
+    var found = "unknown";
+    iterateBoxes(bytes, 0, bytes.length, function (type, start, bodyStart, end) {
+      if (type === "moov") {
+        iterateBoxes(bytes, bodyStart, end, function (cType, cStart, cBody, cEnd) {
+          if (cType === "trak") {
+            iterateBoxes(bytes, cBody, cEnd, function (tType, tStart, tBody, tEnd) {
+              if (tType === "mdia") {
+                iterateBoxes(bytes, tBody, tEnd, function (mType, mStart, mBody, mEnd) {
+                  if (mType === "hdlr" && mBody + 12 <= mEnd) {
+                    var h = readBoxType(bytes, mBody + 8);
+                    if (h === "vide") found = "video";
+                    else if (h === "soun" && found !== "video") found = "audio";
+                  }
+                });
+              }
+            });
+          }
+        });
+      }
+    });
+    return found;
+  }
+
+  function patchRangeObservers() {
+    // 1. Observe XMLHttpRequest Range requests (read-only)
+    try {
+      var XHR = waive(pageWin.XMLHttpRequest);
+      if (XHR && XHR.prototype) {
+        var xProto = waive(XHR.prototype);
+        if (typeof xProto.open === "function" && !waive(xProto.open)[MARK]) {
+          var origOpen = xProto.open;
+          var wrappedOpen = exportFunction(function (method, url) {
+            var self = waive(this);
+            try {
+              xhrMetaMap.set(self, {
+                method: String(method || "GET").toUpperCase(),
+                url: String(url || ""),
+                hasRange: false
+              });
+            } catch (e) {}
+            return callPage(origOpen, self, arguments);
+          }, window);
+          setMark(waive(wrappedOpen));
+          xProto.open = wrappedOpen;
+        }
+
+        if (typeof xProto.setRequestHeader === "function" && !waive(xProto.setRequestHeader)[MARK]) {
+          var origSetHeader = xProto.setRequestHeader;
+          var wrappedSetHeader = exportFunction(function (name, value) {
+            var self = waive(this);
+            try {
+              if (String(name || "").toLowerCase() === "range") {
+                var meta = xhrMetaMap.get(self);
+                if (meta) meta.hasRange = true;
+              }
+            } catch (e) {}
+            return callPage(origSetHeader, self, arguments);
+          }, window);
+          setMark(waive(wrappedSetHeader));
+          xProto.setRequestHeader = wrappedSetHeader;
+        }
+
+        if (typeof xProto.send === "function" && !waive(xProto.send)[MARK]) {
+          var origSend = xProto.send;
+          var wrappedSend = exportFunction(function () {
+            var self = waive(this);
+            try {
+              var meta = xhrMetaMap.get(self);
+              if (meta && meta.hasRange && meta.url && typeof self.addEventListener === "function") {
+                self.addEventListener(
+                  "load",
+                  exportFunction(function () {
+                    try {
+                      if (self.status === 206 || self.status === 200) {
+                        var cr = self.getResponseHeader("content-range");
+                        var ct = self.getResponseHeader("content-type") || "";
+                        var total = parseContentRangeTotal(cr);
+                        recordRangeMedia(self.responseURL || meta.url, ct, total);
+                      }
+                    } catch (e) {}
+                  }, window),
+                  cloneInto({ once: true }, window)
+                );
+              }
+            } catch (e) {}
+            return callPage(origSend, self, arguments);
+          }, window);
+          setMark(waive(wrappedSend));
+          xProto.send = wrappedSend;
+        }
+      }
+    } catch (e) {
+      log("could not patch XHR observer", e);
+    }
+
+    // 2. Observe fetch() Range requests (read-only, returns original promise untouched)
+    try {
+      if (typeof pageWin.fetch === "function" && !waive(pageWin.fetch)[MARK]) {
+        var origFetch = pageWin.fetch;
+        var wrappedFetch = exportFunction(function (input, init) {
+          var reqUrl = "";
+          var isRange = false;
+          try {
+            if (typeof input === "string") {
+              reqUrl = input;
+            } else if (input && typeof waive(input).url === "string") {
+              reqUrl = waive(input).url;
+              isRange = hasRangeHeader(waive(input).headers);
+            }
+            if (!isRange && init) {
+              isRange = hasRangeHeader(waive(init).headers);
+            }
+          } catch (e) {}
+
+          var promise = callPage(origFetch, waive(this), arguments);
+          if (isRange && reqUrl && promise && typeof promise.then === "function") {
+            try {
+              waive(promise).then(
+                exportFunction(function (resp) {
+                  try {
+                    var r = waive(resp);
+                    if (r && (r.status === 206 || r.status === 200) && r.headers) {
+                      var cr = r.headers.get("content-range");
+                      var ct = r.headers.get("content-type") || "";
+                      var total = parseContentRangeTotal(cr);
+                      recordRangeMedia(r.url || reqUrl, ct, total);
+                    }
+                  } catch (e) {}
+                }, window),
+                exportFunction(function () {}, window)
+              );
+            } catch (e) {}
+          }
+          return promise;
+        }, window);
+        setMark(waive(wrappedFetch));
+        pageWin.fetch = wrappedFetch;
+      }
+    } catch (e) {
+      log("could not patch fetch observer", e);
+    }
+  }
+
   patchMse();
+  patchRangeObservers();
   patchAll();
   loadSettings();
 

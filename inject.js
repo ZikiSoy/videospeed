@@ -37,6 +37,7 @@ var tc = {
     startHidden: false, 
     debugLogging: false,
     controllerOpacity: 0.3, 
+    downloadThreads: 4,
     keyBindings: [],
     blacklist: `\
       www.instagram.com
@@ -188,6 +189,7 @@ chrome.storage.sync.get(tc.settings, function (storage) {
       debugLogging: tc.settings.debugLogging,
       enabled: tc.settings.enabled,
       controllerOpacity: tc.settings.controllerOpacity,
+      downloadThreads: tc.settings.downloadThreads,
       blacklist: tc.settings.blacklist.replace(regStrip, "")
     });
   }
@@ -201,7 +203,18 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   tc.settings.debugLogging = Boolean(storage.debugLogging);
   tc.settings.logLevel = tc.settings.debugLogging ? 5 : 3;
   tc.settings.controllerOpacity = Number(storage.controllerOpacity);
+  tc.settings.downloadThreads =
+    storage.downloadThreads !== undefined ? Number(storage.downloadThreads) : 4;
   tc.settings.blacklist = String(storage.blacklist);
+
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener(function (changes, area) {
+      if (area !== "sync") return;
+      if (changes.downloadThreads) {
+        tc.settings.downloadThreads = Number(changes.downloadThreads.newValue) || 4;
+      }
+    });
+  }
 
   debugConsole("content script active", {
     href: location.href,
@@ -1634,11 +1647,189 @@ function saveMseCapturedTracks(video) {
   });
 }
 
+function getDownloadThreads() {
+  var n = Number(tc.settings.downloadThreads);
+  if (!isFinite(n) || n < 1) return 1;
+  if (n > 16) return 16;
+  return Math.round(n);
+}
+
+function parseContentRangeTotalSize(headerVal) {
+  if (!headerVal) return 0;
+  var m = String(headerVal).match(/bytes\s+\d+-\d+\/(\d+)/i);
+  return m ? Number(m[1]) || 0 : 0;
+}
+
+function probeRangeSupport(url, signal, knownTotalSize) {
+  var probeEnd = 65535;
+  var opts = {
+    credentials: "include",
+    headers: { Range: "bytes=0-" + probeEnd }
+  };
+  if (signal) opts.signal = signal;
+
+  return fetch(url, opts).then(function (resp) {
+    if (resp.status !== 206) {
+      return { supported: false, status: resp.status };
+    }
+    var contentType = resp.headers.get("content-type") || "";
+    var totalSize =
+      parseContentRangeTotalSize(resp.headers.get("content-range")) ||
+      Number(knownTotalSize) ||
+      0;
+
+    return resp.arrayBuffer().then(function (ab) {
+      var firstBytes = new Uint8Array(ab);
+      if (totalSize > 0) {
+        return {
+          supported: true,
+          totalSize: totalSize,
+          contentType: contentType,
+          firstBytes: firstBytes
+        };
+      }
+      // Fallback: try HEAD for Content-Length if Content-Range was hidden by CORS
+      var headOpts = { method: "HEAD", credentials: "include" };
+      if (signal) headOpts.signal = signal;
+      return fetch(url, headOpts)
+        .then(function (hResp) {
+          var len = Number(hResp.headers.get("content-length")) || 0;
+          if (len > 0) {
+            return {
+              supported: true,
+              totalSize: len,
+              contentType: contentType || hResp.headers.get("content-type") || "",
+              firstBytes: firstBytes
+            };
+          }
+          return { supported: false };
+        })
+        .catch(function () {
+          return { supported: false };
+        });
+    });
+  });
+}
+
+function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, attempt) {
+  var opts = {
+    credentials: "include",
+    headers: { Range: "bytes=" + start + "-" + end }
+  };
+  if (signal) opts.signal = signal;
+
+  return fetch(url, opts)
+    .then(function (resp) {
+      if (resp.status !== 206 && resp.status !== 200) {
+        throw new Error("Range HTTP " + resp.status);
+      }
+      if (!resp.body || typeof resp.body.getReader !== "function") {
+        return resp.arrayBuffer().then(function (ab) {
+          var u8 = new Uint8Array(ab);
+          if (onDeltaBytes) onDeltaBytes(u8.byteLength);
+          return u8;
+        });
+      }
+      var reader = resp.body.getReader();
+      var parts = [];
+      var got = 0;
+
+      function readLoop() {
+        return reader.read().then(function (res) {
+          if (res.done) {
+            if (parts.length === 1) return parts[0];
+            var merged = new Uint8Array(got);
+            var off = 0;
+            for (var i = 0; i < parts.length; i++) {
+              merged.set(parts[i], off);
+              off += parts[i].byteLength;
+            }
+            return merged;
+          }
+          var val = res.value;
+          parts.push(val);
+          got += val.byteLength;
+          if (onDeltaBytes) onDeltaBytes(val.byteLength);
+          return readLoop();
+        });
+      }
+      return readLoop();
+    })
+    .catch(function (err) {
+      if (signal && signal.aborted) throw err;
+      var tries = attempt || 0;
+      if (tries < 2) {
+        return new Promise(function (resolve) {
+          setTimeout(resolve, tries === 0 ? 350 : 900);
+        }).then(function () {
+          return fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, tries + 1);
+        });
+      }
+      throw err;
+    });
+}
+
+function fetchRangeChunks(url, totalSize, threads, signal, onDeltaBytes, firstChunkBytes) {
+  var chunkSize = Math.max(
+    1024 * 1024,
+    Math.min(4 * 1024 * 1024, Math.ceil(totalSize / (threads * 4)))
+  );
+  var tasks = [];
+  var offset = 0;
+  var results = [];
+  var slotOffset = 0;
+
+  if (firstChunkBytes && firstChunkBytes.byteLength > 0) {
+    results[0] = firstChunkBytes;
+    offset = firstChunkBytes.byteLength;
+    slotOffset = 1;
+    if (onDeltaBytes) onDeltaBytes(firstChunkBytes.byteLength);
+  }
+
+  while (offset < totalSize) {
+    var end = Math.min(totalSize - 1, offset + chunkSize - 1);
+    tasks.push({ slot: slotOffset + tasks.length, start: offset, end: end });
+    offset = end + 1;
+  }
+
+  if (!tasks.length) {
+    return Promise.resolve(results);
+  }
+
+  var nextIdx = 0;
+  var workerCount = Math.min(Math.max(1, threads), tasks.length);
+
+  function runWorker() {
+    if (signal && signal.aborted) {
+      return Promise.reject(new Error("Aborted"));
+    }
+    if (nextIdx >= tasks.length) return Promise.resolve();
+    var task = tasks[nextIdx++];
+    return fetchSingleRangeChunk(url, task.start, task.end, signal, onDeltaBytes, 0).then(
+      function (bytes) {
+        results[task.slot] = bytes;
+        return runWorker();
+      }
+    );
+  }
+
+  var workers = [];
+  for (var i = 0; i < workerCount; i++) {
+    workers.push(runWorker());
+  }
+  return Promise.all(workers).then(function () {
+    return results;
+  });
+}
+
 function downloadDirectVideo(video, src) {
   if (video.vsc.downloadJob) return;
 
   var aborted = false;
+  var threads = getDownloadThreads();
   var controller = typeof AbortController === "function" ? new AbortController() : null;
+  var signal = controller ? controller.signal : null;
+
   video.vsc.downloadJob = {
     cancel: function () {
       aborted = true;
@@ -1659,76 +1850,130 @@ function downloadDirectVideo(video, src) {
 
   setDownloadButtonState(video, "active", "0%", "Downloading video... Click to cancel");
 
+  function runSingleThreadFetch(title) {
+    var fetchOpts = { credentials: "include" };
+    if (signal) fetchOpts.signal = signal;
+
+    return fetch(src, fetchOpts).then(function (response) {
+      if (!response.ok) {
+        throw new Error("HTTP " + response.status);
+      }
+      var contentType = response.headers.get("content-type") || "";
+      var total = Number(response.headers.get("content-length")) || 0;
+
+      if (!response.body || typeof response.body.getReader !== "function") {
+        return response.blob().then(function (blob) {
+          return { blob: blob, contentType: contentType || blob.type, firstBytes: null };
+        });
+      }
+
+      var reader = response.body.getReader();
+      var chunks = [];
+      var received = 0;
+      var firstBytes = null;
+
+      function pump() {
+        return reader.read().then(function (res) {
+          if (aborted) {
+            try {
+              reader.cancel();
+            } catch (e) {}
+            return null;
+          }
+          if (res.done) {
+            var cleanType = contentType.split(";")[0].trim() || "application/octet-stream";
+            var blob = new Blob(chunks, { type: cleanType });
+            chunks.length = 0;
+            return {
+              blob: blob,
+              contentType: contentType,
+              firstBytes: firstBytes
+            };
+          }
+          var val = res.value;
+          if (!firstBytes && val && val.length) {
+            firstBytes = val.slice(0, Math.min(val.length, 256));
+          }
+          chunks.push(val);
+          received += val.byteLength;
+          if (total > 0) {
+            var pct = Math.min(99, Math.round((received / total) * 100));
+            setDownloadButtonState(
+              video,
+              "active",
+              pct + "%",
+              "Downloading " + pct + "%... Click to cancel"
+            );
+          } else {
+            var mb = (received / (1024 * 1024)).toFixed(1);
+            setDownloadButtonState(
+              video,
+              "active",
+              mb + "M",
+              "Downloading " + mb + " MB... Click to cancel"
+            );
+          }
+          return pump();
+        });
+      }
+
+      return pump();
+    });
+  }
+
   resolveVideoTitle(video).then(function (title) {
     if (aborted) return;
 
-    var fetchOpts = { credentials: "include" };
-    if (controller) fetchOpts.signal = controller.signal;
+    var startPromise =
+      threads > 1
+        ? probeRangeSupport(src, signal, 0)
+            .then(function (probe) {
+              if (aborted) return null;
+              if (probe && probe.supported && probe.totalSize >= 2 * 1024 * 1024) {
+                var received = 0;
+                var total = probe.totalSize;
+                return fetchRangeChunks(
+                  src,
+                  total,
+                  threads,
+                  signal,
+                  function (delta) {
+                    if (aborted) return;
+                    received += delta;
+                    var pct = Math.min(99, Math.round((received / total) * 100));
+                    setDownloadButtonState(
+                      video,
+                      "active",
+                      pct + "%",
+                      "Downloading " + pct + "% (" + threads + " threads)... Click to cancel"
+                    );
+                  },
+                  probe.firstBytes
+                ).then(function (chunks) {
+                  if (aborted) return null;
+                  var cleanType =
+                    probe.contentType.split(";")[0].trim() || "application/octet-stream";
+                  var firstBytes = probe.firstBytes
+                    ? probe.firstBytes.slice(0, Math.min(probe.firstBytes.length, 256))
+                    : null;
+                  var blob = new Blob(chunks, { type: cleanType });
+                  chunks.length = 0;
+                  return {
+                    blob: blob,
+                    contentType: probe.contentType,
+                    firstBytes: firstBytes
+                  };
+                });
+              }
+              return runSingleThreadFetch(title);
+            })
+            .catch(function (err) {
+              if (aborted) throw err;
+              return runSingleThreadFetch(title);
+            })
+        : runSingleThreadFetch(title);
 
-    fetch(src, fetchOpts)
-      .then(function (response) {
-        if (!response.ok) {
-          throw new Error("HTTP " + response.status);
-        }
-        var contentType = response.headers.get("content-type") || "";
-        var total = Number(response.headers.get("content-length")) || 0;
-
-        if (!response.body || typeof response.body.getReader !== "function") {
-          return response.blob().then(function (blob) {
-            return { blob: blob, contentType: contentType || blob.type, firstBytes: null };
-          });
-        }
-
-        var reader = response.body.getReader();
-        var chunks = [];
-        var received = 0;
-        var firstBytes = null;
-
-        function pump() {
-          return reader.read().then(function (res) {
-            if (aborted) {
-              try {
-                reader.cancel();
-              } catch (e) {}
-              return null;
-            }
-            if (res.done) {
-              var cleanType = contentType.split(";")[0].trim() || "application/octet-stream";
-              return {
-                blob: new Blob(chunks, { type: cleanType }),
-                contentType: contentType,
-                firstBytes: firstBytes
-              };
-            }
-            var val = res.value;
-            if (!firstBytes && val && val.length) {
-              firstBytes = val.slice(0, Math.min(val.length, 256));
-            }
-            chunks.push(val);
-            received += val.byteLength;
-            if (total > 0) {
-              var pct = Math.min(99, Math.round((received / total) * 100));
-              setDownloadButtonState(
-                video,
-                "active",
-                pct + "%",
-                "Downloading " + pct + "%... Click to cancel"
-              );
-            } else {
-              var mb = (received / (1024 * 1024)).toFixed(1);
-              setDownloadButtonState(
-                video,
-                "active",
-                mb + "M",
-                "Downloading " + mb + " MB... Click to cancel"
-              );
-            }
-            return pump();
-          });
-        }
-
-        return pump();
-      })
+    startPromise
       .then(function (res) {
         if (aborted || !res) return;
         video.vsc.downloadJob = null;
@@ -1747,10 +1992,190 @@ function downloadDirectVideo(video, src) {
   });
 }
 
+function tryDownloadDashMultiThreaded(video, info, onFallback) {
+  var capture = window.__vscCapture;
+  var threads = getDownloadThreads();
+  if (
+    threads <= 1 ||
+    !capture ||
+    typeof capture.getDashRangeUrls !== "function" ||
+    typeof capture.detectMp4TrackKind !== "function" ||
+    typeof capture.muxFmp4Chunks !== "function"
+  ) {
+    onFallback();
+    return;
+  }
+
+  var now = Date.now();
+  var candidates = capture.getDashRangeUrls().filter(function (item) {
+    return now - item.lastSeenAt < 10 * 60 * 1000 && item.url;
+  });
+  if (!candidates.length) {
+    onFallback();
+    return;
+  }
+
+  var aborted = false;
+  var controller = typeof AbortController === "function" ? new AbortController() : null;
+  var signal = controller ? controller.signal : null;
+
+  video.vsc.downloadJob = {
+    cancel: function () {
+      aborted = true;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (e) {}
+      }
+      video.vsc.downloadJob = null;
+      setDownloadButtonState(
+        video,
+        "idle",
+        "↓",
+        "Download buffered video (accelerates buffering if incomplete)"
+      );
+    }
+  };
+
+  setDownloadButtonState(
+    video,
+    "active",
+    "0%",
+    "Probing DASH streams (" + threads + " threads)... Click to cancel"
+  );
+
+  // Probe up to 4 most recent Range media URLs to identify video and audio streams
+  var toProbe = candidates.slice(0, 4);
+  Promise.all(
+    toProbe.map(function (item) {
+      return probeRangeSupport(item.url, signal, item.totalSize)
+        .then(function (probe) {
+          if (!probe || !probe.supported || !probe.totalSize || !probe.firstBytes) return null;
+          var kind = capture.detectMp4TrackKind(probe.firstBytes);
+          if (kind === "unknown") {
+            var ct = String(probe.contentType || item.contentType || "").toLowerCase();
+            if (ct.indexOf("video/") === 0) kind = "video";
+            else if (ct.indexOf("audio/") === 0) kind = "audio";
+          }
+          return {
+            url: item.url,
+            kind: kind,
+            totalSize: probe.totalSize,
+            contentType: probe.contentType || item.contentType || "",
+            firstBytes: probe.firstBytes
+          };
+        })
+        .catch(function () {
+          return null;
+        });
+    })
+  ).then(function (probed) {
+    if (aborted) return;
+
+    var videoTrack = null;
+    var audioTrack = null;
+    for (var i = 0; i < probed.length; i++) {
+      var p = probed[i];
+      if (!p) continue;
+      if (p.kind === "video" && !videoTrack) videoTrack = p;
+      else if (p.kind === "audio" && !audioTrack) audioTrack = p;
+    }
+
+    var needAudio = info.trackCount > 1;
+    if (!videoTrack || (needAudio && !audioTrack)) {
+      video.vsc.downloadJob = null;
+      onFallback();
+      return;
+    }
+
+    var grandTotal = videoTrack.totalSize + (audioTrack ? audioTrack.totalSize : 0);
+    var received = 0;
+    function onDelta(n) {
+      if (aborted) return;
+      received += n;
+      var pct = Math.min(99, Math.round((received / grandTotal) * 100));
+      setDownloadButtonState(
+        video,
+        "active",
+        pct + "%",
+        "DASH " + pct + "% (" + threads + " threads)... Click to cancel"
+      );
+    }
+
+    var audioThreads = audioTrack ? Math.min(2, Math.max(1, Math.floor(threads / 3))) : 0;
+    var videoThreads = Math.max(1, threads - audioThreads);
+
+    var vPromise = fetchRangeChunks(
+      videoTrack.url,
+      videoTrack.totalSize,
+      videoThreads,
+      signal,
+      onDelta,
+      videoTrack.firstBytes
+    );
+    var aPromise = audioTrack
+      ? fetchRangeChunks(
+          audioTrack.url,
+          audioTrack.totalSize,
+          audioThreads,
+          signal,
+          onDelta,
+          audioTrack.firstBytes
+        )
+      : Promise.resolve(null);
+
+    Promise.all([vPromise, aPromise, resolveVideoTitle(video)])
+      .then(function (res) {
+        if (aborted) return;
+        var vChunks = res[0];
+        var aChunks = res[1];
+        var title = res[2];
+        video.vsc.downloadJob = null;
+
+        if (aChunks) {
+          var muxed = capture.muxFmp4Chunks(vChunks, aChunks);
+          if (muxed && muxed.size > 0) {
+            vChunks.length = 0;
+            aChunks.length = 0;
+            triggerBlobDownload(muxed, title + ".mp4");
+            flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
+            return;
+          }
+          // Fallback to separate tracks if muxing failed
+          var vBlob = new Blob(vChunks, { type: "video/mp4" });
+          var aBlob = new Blob(aChunks, { type: "audio/mp4" });
+          vChunks.length = 0;
+          aChunks.length = 0;
+          triggerBlobDownload(vBlob, title + ".mp4");
+          setTimeout(function () {
+            triggerBlobDownload(aBlob, title + " (audio).m4a");
+          }, 350);
+          flashDownloadResult(video, "✓", "Saved: " + title);
+        } else {
+          var ext = guessExtFromMimeAndUrl(
+            videoTrack.contentType,
+            videoTrack.url,
+            videoTrack.firstBytes
+          );
+          var singleBlob = new Blob(vChunks, { type: videoTrack.contentType || "video/mp4" });
+          vChunks.length = 0;
+          triggerBlobDownload(singleBlob, title + "." + ext);
+          flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+        }
+      })
+      .catch(function (err) {
+        if (aborted) return;
+        log("DASH multi-thread download failed, falling back to MSE buffering: " + err, 4);
+        video.vsc.downloadJob = null;
+        onFallback();
+      });
+  });
+}
+
 function downloadVideo(video) {
   if (!video || !video.vsc) return;
 
-  // Clicking again while active: save what's buffered so far (MSE) or cancel (direct fetch).
+  // Clicking again while active: save what's buffered so far (MSE) or cancel (direct/DASH fetch).
   if (video.vsc.downloadJob) {
     video.vsc.downloadJob.cancel(true);
     return;
@@ -1789,6 +2214,17 @@ function downloadVideo(video) {
     return;
   }
 
+  // If DASH single-file Range URLs (e.g. Bilibili .m4s) are available and threads > 1,
+  // download them with multi-threaded Range requests and mux into one .mp4.
+  // Otherwise seamlessly fall back to MSE accelerated buffering!
+  tryDownloadDashMultiThreaded(video, info, function () {
+    startMseAcceleratedBuffering(video, info, cov);
+  });
+}
+
+function startMseAcceleratedBuffering(video, info, cov) {
+  var capture = window.__vscCapture;
+  var duration = video.duration;
   // Not fully buffered yet -> accelerate buffering until complete, then save!
   var origState = {
     currentTime: video.currentTime,

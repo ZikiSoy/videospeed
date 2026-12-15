@@ -221,6 +221,11 @@
         <input id="videoCacheTime" type="number" min="0" max="120" step="1" value="10" />
       </div>
       <div class="row">
+        <label for="downloadThreads">Download threads<br />
+        <em>Concurrent Range download connections for direct videos and DASH streams (default: 4, 1 = single-threaded, 4-8 recommended).</em></label>
+        <input id="downloadThreads" type="number" min="1" max="16" step="1" value="4" />
+      </div>
+      <div class="row">
         <label for="blacklist"
           >Sites on which extension is disabled<br />
           (one per line)<br />

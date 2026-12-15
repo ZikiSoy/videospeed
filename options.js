@@ -11,6 +11,7 @@ var tcDefaults = {
   debugLogging: false, // default: false
   controllerOpacity: 0.3, // default: 0.3
   videoCacheTime: 10, // default: 10 minutes cache
+  downloadThreads: 4, // default: 4 concurrent Range threads
   keyBindings: [
     { action: "display", key: 86, value: 0, force: false, predefined: true }, // V
     { action: "slower", key: 83, value: 0.1, force: false, predefined: true }, // S
@@ -259,6 +260,10 @@ function save_options() {
   var startHidden = document.getElementById("startHidden").checked;
   var controllerOpacity = document.getElementById("controllerOpacity").value;
   var videoCacheTime = Number(document.getElementById("videoCacheTime").value);
+  var downloadThreads = Number(document.getElementById("downloadThreads").value);
+  if (!isFinite(downloadThreads) || downloadThreads < 1) downloadThreads = 1;
+  if (downloadThreads > 16) downloadThreads = 16;
+  downloadThreads = Math.round(downloadThreads);
   var blacklist = document.getElementById("blacklist").value;
 
   chrome.storage.sync.remove([
@@ -284,6 +289,7 @@ function save_options() {
       startHidden: startHidden,
       controllerOpacity: controllerOpacity,
       videoCacheTime: isNaN(videoCacheTime) ? 10 : videoCacheTime,
+      downloadThreads: downloadThreads,
       keyBindings: keyBindings,
       blacklist: blacklist.replace(regStrip, "")
     },
@@ -311,6 +317,8 @@ function restore_options() {
       storage.controllerOpacity;
     document.getElementById("videoCacheTime").value =
       storage.videoCacheTime !== undefined ? storage.videoCacheTime : 10;
+    document.getElementById("downloadThreads").value =
+      storage.downloadThreads !== undefined ? storage.downloadThreads : 4;
     document.getElementById("blacklist").value = storage.blacklist;
 
     // ensure that there is a "display" binding for upgrades from versions that had it as a separate binding
