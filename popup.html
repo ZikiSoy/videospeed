@@ -1,18 +1,42 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
-    <title>Video Speed Controller: Popup</title>
+    <meta charset="utf-8" />
+    <title>Speedy Video Control</title>
     <link rel="stylesheet" href="popup.css" />
     <script src="popup.js"></script>
   </head>
   <body>
-    <button id="enable" class="hide">Enable</button>
-    <button id="disable">Disable</button>
-    <span id="status" class="hide"></span>
-    <hr />
-    <button id="config">Settings</button>
-    <hr />
-    <button id="feedback" class="secondary">Send feedback</button>
-    <button id="about" class="secondary">About</button>
+    <div class="popup">
+      <header class="popup-header">
+        <img class="popup-icon" src="icons/icon48.png" alt="" />
+        <div class="popup-title-wrap">
+          <h1>Speedy</h1>
+          <p class="popup-sub">Video Control</p>
+        </div>
+      </header>
+
+      <div class="popup-section">
+        <button id="enable" type="button" class="btn-enable hide">Enable Extension</button>
+        <button id="disable" type="button" class="btn-disable">Disable Extension</button>
+        <div id="status" class="status-banner hide" role="status" aria-live="polite"></div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="popup-section">
+        <button id="config" type="button" class="btn-menu">
+          <span>Settings</span>
+          <span class="chevron" aria-hidden="true">›</span>
+        </button>
+      </div>
+
+      <div class="divider"></div>
+
+      <footer class="popup-footer">
+        <button id="feedback" type="button" class="btn-link secondary">Feedback</button>
+        <button id="about" type="button" class="btn-link secondary">About</button>
+      </footer>
+    </div>
   </body>
 </html>
