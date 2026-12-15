@@ -2427,10 +2427,466 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
   });
 }
 
+// --- HLS (.m3u8) multi-threaded segment downloader (+ AES-128 + OPFS) -------
+
+function parseHlsAttrs(attrStr) {
+  var attrs = {};
+  var re = /([A-Z0-9-]+)=("([^"]*)"|([^,]*))/gi;
+  var m;
+  while ((m = re.exec(attrStr)) !== null) {
+    attrs[m[1].toUpperCase()] = m[3] !== undefined ? m[3] : m[4];
+  }
+  return attrs;
+}
+
+function hexToIvBytes(hexStr) {
+  var clean = String(hexStr || "").replace(/^0x/i, "").trim();
+  if (!clean) return null;
+  while (clean.length < 32) clean = "0" + clean;
+  var out = new Uint8Array(16);
+  for (var i = 0; i < 16; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+  }
+  return out;
+}
+
+function seqToIvBytes(seq) {
+  var out = new Uint8Array(16);
+  var hi = Math.floor(seq / 4294967296);
+  var lo = seq >>> 0;
+  out[8] = (hi >>> 24) & 0xff;
+  out[9] = (hi >>> 16) & 0xff;
+  out[10] = (hi >>> 8) & 0xff;
+  out[11] = hi & 0xff;
+  out[12] = (lo >>> 24) & 0xff;
+  out[13] = (lo >>> 16) & 0xff;
+  out[14] = (lo >>> 8) & 0xff;
+  out[15] = lo & 0xff;
+  return out;
+}
+
+function parseHlsByteRange(val, prevEnd) {
+  var parts = String(val || "").split("@");
+  var length = Number(parts[0]);
+  if (!isFinite(length) || length <= 0) return null;
+  var start = parts.length > 1 ? Number(parts[1]) : prevEnd;
+  if (!isFinite(start) || start < 0) start = 0;
+  return { start: start, end: start + length - 1 };
+}
+
+function parseM3u8Playlist(text, baseUrl) {
+  var lines = String(text || "").split(/\r?\n/);
+  var isMaster = false;
+  var variants = [];
+  var segments = [];
+  var mediaSeq = 0;
+  var currentKey = null;
+  var pendingByteRange = null;
+  var prevByteRangeEnd = 0;
+  var hasEndList = false;
+  var isVod = false;
+  var hasMap = false;
+  var unsupportedEncryption = false;
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line) continue;
+
+    if (line.indexOf("#EXT-X-STREAM-INF:") === 0) {
+      isMaster = true;
+      var vAttrs = parseHlsAttrs(line.slice("#EXT-X-STREAM-INF:".length));
+      var bw = Number(vAttrs.BANDWIDTH) || 0;
+      for (var j = i + 1; j < lines.length; j++) {
+        var nextLine = lines[j].trim();
+        if (!nextLine || nextLine.charAt(0) === "#") continue;
+        try {
+          variants.push({ url: new URL(nextLine, baseUrl).href, bandwidth: bw });
+        } catch (e) {}
+        i = j;
+        break;
+      }
+      continue;
+    }
+
+    if (line.indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0) {
+      mediaSeq = Number(line.slice("#EXT-X-MEDIA-SEQUENCE:".length).trim()) || 0;
+      continue;
+    }
+    if (line.indexOf("#EXT-X-ENDLIST") === 0) {
+      hasEndList = true;
+      continue;
+    }
+    if (line.indexOf("#EXT-X-PLAYLIST-TYPE:") === 0) {
+      if (line.toUpperCase().indexOf("VOD") !== -1) isVod = true;
+      continue;
+    }
+    if (line.indexOf("#EXT-X-KEY:") === 0) {
+      var kAttrs = parseHlsAttrs(line.slice("#EXT-X-KEY:".length));
+      var method = String(kAttrs.METHOD || "NONE").toUpperCase();
+      if (method === "NONE") {
+        currentKey = null;
+      } else if (method === "AES-128" && kAttrs.URI) {
+        try {
+          currentKey = {
+            method: "AES-128",
+            uri: new URL(kAttrs.URI, baseUrl).href,
+            iv: kAttrs.IV ? hexToIvBytes(kAttrs.IV) : null
+          };
+        } catch (e) {
+          unsupportedEncryption = true;
+        }
+      } else {
+        unsupportedEncryption = true;
+      }
+      continue;
+    }
+    if (line.indexOf("#EXT-X-MAP:") === 0) {
+      var mAttrs = parseHlsAttrs(line.slice("#EXT-X-MAP:".length));
+      if (mAttrs.URI) {
+        try {
+          hasMap = true;
+          var mapBr = mAttrs.BYTERANGE ? parseHlsByteRange(mAttrs.BYTERANGE, 0) : null;
+          segments.push({
+            url: new URL(mAttrs.URI, baseUrl).href,
+            key: currentKey,
+            seq: mediaSeq,
+            byteRange: mapBr,
+            isMap: true
+          });
+        } catch (e) {}
+      }
+      continue;
+    }
+    if (line.indexOf("#EXT-X-BYTERANGE:") === 0) {
+      pendingByteRange = parseHlsByteRange(
+        line.slice("#EXT-X-BYTERANGE:".length).trim(),
+        prevByteRangeEnd
+      );
+      if (pendingByteRange) prevByteRangeEnd = pendingByteRange.end + 1;
+      continue;
+    }
+    if (line.charAt(0) === "#") continue;
+
+    try {
+      var segUrl = new URL(line, baseUrl).href;
+      segments.push({
+        url: segUrl,
+        key: currentKey,
+        seq: mediaSeq + segments.filter(function (s) { return !s.isMap; }).length,
+        byteRange: pendingByteRange,
+        isMap: false
+      });
+      pendingByteRange = null;
+    } catch (e) {}
+  }
+
+  if (isMaster && variants.length) {
+    variants.sort(function (a, b) {
+      return b.bandwidth - a.bandwidth;
+    });
+    return { isMaster: true, variants: variants };
+  }
+
+  var ext = "ts";
+  if (hasMap) {
+    ext = "mp4";
+  } else if (segments.length) {
+    var sampleUrl = segments[0].url;
+    if (/\.(m4s|mp4|m4v)(\?|$)/i.test(sampleUrl)) ext = "mp4";
+  }
+
+  return {
+    isMaster: false,
+    segments: segments,
+    hasEndList: hasEndList,
+    isVod: isVod,
+    unsupportedEncryption: unsupportedEncryption,
+    ext: ext
+  };
+}
+
+function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
+  var opts = { credentials: "include" };
+  if (signal) opts.signal = signal;
+  if (seg.byteRange) {
+    opts.headers = { Range: "bytes=" + seg.byteRange.start + "-" + seg.byteRange.end };
+  }
+
+  function getCryptoKey(uri) {
+    if (keyCache.has(uri)) return keyCache.get(uri);
+    var kOpts = { credentials: "include" };
+    if (signal) kOpts.signal = signal;
+    var p = fetch(uri, kOpts)
+      .then(function (r) {
+        if (!r.ok) throw new Error("Key HTTP " + r.status);
+        return r.arrayBuffer();
+      })
+      .then(function (ab) {
+        return crypto.subtle.importKey("raw", ab, { name: "AES-CBC" }, false, ["decrypt"]);
+      });
+    keyCache.set(uri, p);
+    return p;
+  }
+
+  return fetch(seg.url, opts)
+    .then(function (resp) {
+      if (!resp.ok) throw new Error("Segment HTTP " + resp.status);
+      return resp.arrayBuffer();
+    })
+    .then(function (ab) {
+      if (!seg.key || seg.key.method !== "AES-128") {
+        return new Uint8Array(ab);
+      }
+      var iv = seg.key.iv || seqToIvBytes(seg.seq);
+      return getCryptoKey(seg.key.uri).then(function (cryptoKey) {
+        return crypto.subtle
+          .decrypt({ name: "AES-CBC", iv: iv }, cryptoKey, ab)
+          .then(function (plain) {
+            return new Uint8Array(plain);
+          });
+      });
+    })
+    .catch(function (err) {
+      if (signal && signal.aborted) throw err;
+      var tries = attempt || 0;
+      if (tries < 2) {
+        return new Promise(function (resolve) {
+          setTimeout(resolve, tries === 0 ? 400 : 1000);
+        }).then(function () {
+          return fetchHlsSegmentBytes(seg, keyCache, signal, tries + 1);
+        });
+      }
+      throw err;
+    });
+}
+
+function tryDownloadHlsMultiThreaded(video, onFallback) {
+  var capture = window.__vscCapture;
+  if (!capture || typeof capture.getHlsPlaylists !== "function") {
+    onFallback();
+    return;
+  }
+
+  var playlists = capture.getHlsPlaylists();
+  if (!playlists || !playlists.length) {
+    onFallback();
+    return;
+  }
+
+  var threads = getDownloadThreads();
+  var aborted = false;
+  var controller = typeof AbortController === "function" ? new AbortController() : null;
+  var signal = controller ? controller.signal : null;
+
+  video.vsc.downloadJob = {
+    cancel: function () {
+      aborted = true;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (e) {}
+      }
+      video.vsc.downloadJob = null;
+      setDownloadButtonState(video, "idle", "↓", "Download video");
+    }
+  };
+
+  setDownloadButtonState(
+    video,
+    "active",
+    "0%",
+    "Resolving HLS playlist (" + threads + " threads)... Click to cancel"
+  );
+
+  function loadPlaylistText(item) {
+    if (item.text) return Promise.resolve({ url: item.url, text: item.text });
+    var opts = { credentials: "include" };
+    if (signal) opts.signal = signal;
+    return fetch(item.url, opts).then(function (r) {
+      if (!r.ok) throw new Error("Playlist HTTP " + r.status);
+      return r.text().then(function (t) {
+        return { url: r.url || item.url, text: t };
+      });
+    });
+  }
+
+  function resolveMediaPlaylist(item) {
+    return loadPlaylistText(item).then(function (loaded) {
+      var parsed = parseM3u8Playlist(loaded.text, loaded.url);
+      if (parsed.isMaster && parsed.variants && parsed.variants.length) {
+        return loadPlaylistText({ url: parsed.variants[0].url, text: null }).then(function (sub) {
+          return parseM3u8Playlist(sub.text, sub.url);
+        });
+      }
+      return parsed;
+    });
+  }
+
+  resolveMediaPlaylist(playlists[0])
+    .then(function (media) {
+      if (aborted) return;
+      if (
+        !media ||
+        media.isMaster ||
+        media.unsupportedEncryption ||
+        !media.segments ||
+        !media.segments.length ||
+        (!media.hasEndList && !media.isVod)
+      ) {
+        log("HLS playlist unsuitable for direct multi-thread download, falling back to MSE", 4);
+        video.vsc.downloadJob = null;
+        onFallback();
+        return;
+      }
+
+      var segments = media.segments;
+      var totalSegs = segments.length;
+      var ext = media.ext || "ts";
+      var keyCache = new Map();
+      var opfsApi =
+        tc.settings.opfsDownload && capture.opfs ? capture.opfs : null;
+
+      log(
+        "HLS multi-thread start: segments=" +
+          totalSegs +
+          ", ext=" +
+          ext +
+          ", threads=" +
+          threads +
+          ", opfs=" +
+          Boolean(opfsApi),
+        4
+      );
+
+      var tempPromise = opfsApi ? opfsApi.createTempFile("hls") : Promise.resolve(null);
+
+      return tempPromise.then(function (temp) {
+        if (aborted) {
+          if (temp) {
+            try {
+              temp.writable.abort().catch(function () {});
+            } catch (e) {}
+            opfsApi.removeFile(temp.name);
+          }
+          return;
+        }
+
+        var useOpfs = Boolean(temp);
+        var doneCount = 0;
+        var nextIdx = 0;
+        var nextWriteIdx = 0;
+        var pending = new Map(); // idx -> Uint8Array (for ordered OPFS flush)
+        var memResults = useOpfs ? null : new Array(totalSegs);
+        var writeChain = Promise.resolve();
+
+        function flushOrderedToOpfs() {
+          while (pending.has(nextWriteIdx)) {
+            var segBytes = pending.get(nextWriteIdx);
+            pending.delete(nextWriteIdx);
+            nextWriteIdx++;
+            (function (chunk) {
+              writeChain = writeChain.then(function () {
+                if (aborted) return;
+                return opfsApi.write(temp.writable, chunk);
+              });
+            })(segBytes);
+          }
+        }
+
+        function runWorker() {
+          if (aborted) return Promise.reject(new Error("Aborted"));
+          if (nextIdx >= totalSegs) return Promise.resolve();
+          var idx = nextIdx++;
+          return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0).then(function (bytes) {
+            if (aborted) throw new Error("Aborted");
+            doneCount++;
+            var pct = Math.min(99, Math.round((doneCount / totalSegs) * 100));
+            var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
+            setDownloadButtonState(
+              video,
+              "active",
+              tag,
+              "HLS " + pct + "% (" + doneCount + "/" + totalSegs + ", " + threads + " threads)... Click to cancel"
+            );
+
+            if (useOpfs) {
+              pending.set(idx, bytes);
+              flushOrderedToOpfs();
+              // Backpressure: if many out-of-order segments are waiting, wait for writeChain
+              if (pending.size > threads * 2) {
+                return writeChain.then(runWorker);
+              }
+            } else {
+              memResults[idx] = bytes;
+            }
+            return runWorker();
+          });
+        }
+
+        var workerCount = Math.min(Math.max(1, threads), totalSegs);
+        var workers = [];
+        for (var w = 0; w < workerCount; w++) {
+          workers.push(runWorker());
+        }
+
+        return Promise.all([Promise.all(workers), resolveVideoTitle(video)])
+          .then(function (pair) {
+            var title = pair[1];
+            if (aborted) {
+              if (temp) {
+                try {
+                  temp.writable.abort().catch(function () {});
+                } catch (e) {}
+                opfsApi.removeFile(temp.name);
+              }
+              return;
+            }
+            if (useOpfs) {
+              flushOrderedToOpfs();
+              return writeChain
+                .then(function () {
+                  return temp.writable.close();
+                })
+                .then(function () {
+                  return temp.handle.getFile();
+                })
+                .then(function (file) {
+                  video.vsc.downloadJob = null;
+                  opfsApi.scheduleRemove(temp.name, 180000);
+                  triggerBlobDownload(file, title + "." + ext);
+                  flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+                });
+            }
+            video.vsc.downloadJob = null;
+            var mime = ext === "mp4" ? "video/mp4" : "video/mp2t";
+            var blob = new Blob(memResults, { type: mime });
+            memResults.length = 0;
+            triggerBlobDownload(blob, title + "." + ext);
+            flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+          })
+          .catch(function (err) {
+            if (temp) {
+              try {
+                temp.writable.abort().catch(function () {});
+              } catch (e) {}
+              opfsApi.removeFile(temp.name);
+            }
+            throw err;
+          });
+      });
+    })
+    .catch(function (err) {
+      if (aborted) return;
+      log("HLS multi-thread download failed, falling back to MSE recording: " + err, 4);
+      video.vsc.downloadJob = null;
+      onFallback();
+    });
+}
+
 function downloadVideo(video) {
   if (!video || !video.vsc) return;
 
-  // Clicking again while active: save what's captured so far (MSE) or cancel (direct/DASH fetch).
+  // Clicking again while active: save what's captured so far (MSE) or cancel (direct/DASH/HLS fetch).
   if (video.vsc.downloadJob) {
     video.vsc.downloadJob.cancel(true);
     return;
@@ -2455,13 +2911,14 @@ function downloadVideo(video) {
     return;
   }
 
-  // 2. DASH single-file Range URLs (e.g. Bilibili .m4s): download directly via Range
-  //    with configured thread count and lossless fMP4 mux, without touching playback.
-  // 3. Fallback for HLS / generic MSE: start on-demand recording from 0s, accelerate
-  //    buffering, save, and immediately free all captured chunks from RAM.
+  // 2. DASH single-file Range URLs (e.g. Bilibili .m4s): multi-threaded Range + lossless fMP4 mux
+  // 3. HLS .m3u8 playlists (e.g. supjav / JWPlayer / Pornhub): multi-threaded segment fetch + AES-128 + OPFS
+  // 4. Fallback: on-demand MSE recording
   tryDownloadDashMultiThreaded(video, info, function () {
-    log("downloadVideo: falling back to on-demand MSE recording", 4);
-    startMseAcceleratedBuffering(video);
+    tryDownloadHlsMultiThreaded(video, function () {
+      log("downloadVideo: falling back to on-demand MSE recording", 4);
+      startMseAcceleratedBuffering(video);
+    });
   });
 }
 

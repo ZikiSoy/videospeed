@@ -1974,6 +1974,44 @@
       });
       return list;
     },
+    getHlsPlaylists: function () {
+      var combined = new Map();
+      hlsPlaylists.forEach(function (val, key) {
+        combined.set(key, val);
+      });
+      try {
+        var perf = waive(pageWin.performance) || window.performance;
+        if (perf && typeof perf.getEntriesByType === "function") {
+          var entries = perf.getEntriesByType("resource") || [];
+          var now = Date.now();
+          for (var i = entries.length - 1; i >= 0; i--) {
+            var name = String(entries[i].name || "");
+            if (
+              name.indexOf("http") === 0 &&
+              /\.m3u8(\?|$)/i.test(name) &&
+              !combined.has(name)
+            ) {
+              combined.set(name, {
+                url: name,
+                text: null,
+                isMedia: false,
+                lastSeenAt: now - (entries.length - 1 - i)
+              });
+              if (combined.size >= 20) break;
+            }
+          }
+        }
+      } catch (e) {}
+      var list = Array.from(combined.values());
+      // Prefer media playlists (containing #EXTINF) first, then newest
+      list.sort(function (a, b) {
+        if (Boolean(a.isMedia) !== Boolean(b.isMedia)) {
+          return a.isMedia ? -1 : 1;
+        }
+        return b.lastSeenAt - a.lastSeenAt;
+      });
+      return list;
+    },
     opfs: {
       isEnabled: function () {
         return Boolean(state.opfsEnabled);
@@ -1992,7 +2030,28 @@
   // --- Passive DASH/Range media URL observer ---------------------------------
 
   var rangeMediaUrls = new Map(); // url -> { url, totalSize, contentType, lastSeenAt }
+  var hlsPlaylists = new Map(); // url -> { url, text, isMedia, lastSeenAt }
   var xhrMetaMap = new WeakMap();
+
+  function recordHlsPlaylist(url, text) {
+    try {
+      var absUrl = new URL(url, location.href).href;
+      var trimmed = typeof text === "string" ? text.trim() : null;
+      var isMedia = Boolean(trimmed && trimmed.indexOf("#EXTINF") !== -1);
+      var prev = hlsPlaylists.get(absUrl);
+      hlsPlaylists.set(absUrl, {
+        url: absUrl,
+        text: trimmed || (prev ? prev.text : null),
+        isMedia: isMedia || (prev ? prev.isMedia : false),
+        lastSeenAt: Date.now()
+      });
+      if (hlsPlaylists.size > 20) {
+        var oldestKey = hlsPlaylists.keys().next().value;
+        hlsPlaylists.delete(oldestKey);
+      }
+      log("tracked HLS playlist:", absUrl, "isMedia=", isMedia);
+    } catch (e) {}
+  }
 
   function parseContentRangeTotal(headerVal) {
     if (!headerVal) return 0;
@@ -2119,16 +2178,37 @@
             var self = waive(this);
             try {
               var meta = xhrMetaMap.get(self);
-              if (meta && meta.hasRange && meta.url && typeof self.addEventListener === "function") {
+              if (meta && meta.url && meta.method === "GET" && typeof self.addEventListener === "function") {
                 self.addEventListener(
                   "load",
                   exportFunction(function () {
                     try {
-                      if (self.status === 206 || self.status === 200) {
+                      if (self.status !== 200 && self.status !== 206) return;
+                      var finalUrl = self.responseURL || meta.url;
+                      var ct = self.getResponseHeader("content-type") || "";
+                      if (meta.hasRange) {
                         var cr = self.getResponseHeader("content-range");
-                        var ct = self.getResponseHeader("content-type") || "";
                         var total = parseContentRangeTotal(cr);
-                        recordRangeMedia(self.responseURL || meta.url, ct, total);
+                        recordRangeMedia(finalUrl, ct, total);
+                      }
+                      var rt = self.responseType || "";
+                      var isM3u8Hint =
+                        /\.m3u8(\?|$)/i.test(finalUrl) ||
+                        ct.toLowerCase().indexOf("mpegurl") !== -1;
+                      if (rt === "" || rt === "text") {
+                        var txt = self.responseText;
+                        if (
+                          typeof txt === "string" &&
+                          txt.length > 0 &&
+                          txt.length < 2 * 1024 * 1024 &&
+                          txt.trimStart().indexOf("#EXTM3U") === 0
+                        ) {
+                          recordHlsPlaylist(finalUrl, txt);
+                        } else if (isM3u8Hint) {
+                          recordHlsPlaylist(finalUrl, null);
+                        }
+                      } else if (isM3u8Hint) {
+                        recordHlsPlaylist(finalUrl, null);
                       }
                     } catch (e) {}
                   }, window),
@@ -2166,17 +2246,24 @@
           } catch (e) {}
 
           var promise = callPage(origFetch, waive(this), arguments);
-          if (isRange && reqUrl && promise && typeof promise.then === "function") {
+          var mayBeM3u8 = reqUrl && /\.m3u8(\?|$)/i.test(reqUrl);
+          if ((isRange || mayBeM3u8) && reqUrl && promise && typeof promise.then === "function") {
             try {
               waive(promise).then(
                 exportFunction(function (resp) {
                   try {
                     var r = waive(resp);
                     if (r && (r.status === 206 || r.status === 200) && r.headers) {
-                      var cr = r.headers.get("content-range");
+                      var finalUrl = r.url || reqUrl;
                       var ct = r.headers.get("content-type") || "";
-                      var total = parseContentRangeTotal(cr);
-                      recordRangeMedia(r.url || reqUrl, ct, total);
+                      if (isRange) {
+                        var cr = r.headers.get("content-range");
+                        var total = parseContentRangeTotal(cr);
+                        recordRangeMedia(finalUrl, ct, total);
+                      }
+                      if (mayBeM3u8 || ct.toLowerCase().indexOf("mpegurl") !== -1) {
+                        recordHlsPlaylist(finalUrl, null);
+                      }
                     }
                   } catch (e) {}
                 }, window),
