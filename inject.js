@@ -1613,6 +1613,12 @@ function saveMseCapturedTracks(video) {
     return;
   }
   var result = window.__vscCapture.buildBlobs(video);
+  // Immediately release raw captured chunks from RAM once Blobs are built
+  if (typeof window.__vscCapture.stopRecording === "function") {
+    try {
+      window.__vscCapture.stopRecording(video);
+    } catch (e) {}
+  }
   if (!result || !result.tracks || !result.tracks.length) {
     flashDownloadResult(video, "!", "No buffered media captured yet");
     return;
@@ -1996,7 +2002,6 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
   var capture = window.__vscCapture;
   var threads = getDownloadThreads();
   if (
-    threads <= 1 ||
     !capture ||
     typeof capture.getDashRangeUrls !== "function" ||
     typeof capture.detectMp4TrackKind !== "function" ||
@@ -2175,7 +2180,7 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
 function downloadVideo(video) {
   if (!video || !video.vsc) return;
 
-  // Clicking again while active: save what's buffered so far (MSE) or cancel (direct/DASH fetch).
+  // Clicking again while active: save what's captured so far (MSE) or cancel (direct/DASH fetch).
   if (video.vsc.downloadJob) {
     video.vsc.downloadJob.cancel(true);
     return;
@@ -2185,47 +2190,35 @@ function downloadVideo(video) {
   var capture = window.__vscCapture;
   var info = capture ? capture.getCaptureInfo(video) : null;
 
-  // Direct progressive video (non-blob URL without MSE capture)
-  if (src && src.indexOf("blob:") !== 0 && (!info || !info.hasCapture)) {
+  // 1. Direct progressive video (non-blob URL without MSE)
+  if (src && src.indexOf("blob:") !== 0 && (!info || !info.hasMediaSource)) {
     downloadDirectVideo(video, src);
     return;
   }
 
-  if (!capture || !info || !info.hasCapture) {
-    flashDownloadResult(video, "!", "No buffered video stream detected yet");
+  if (!capture || !info || !info.hasMediaSource) {
+    flashDownloadResult(video, "!", "No video stream detected yet");
     return;
   }
 
-  var duration = video.duration;
-  var ranges =
-    info.trackCount > 1 || info.capturedRanges.length
-      ? info.capturedRanges
-      : getRangesFromVideoBuffered(video);
-  var cov = analyzeCoverage(ranges, duration);
-  var alreadyComplete =
-    !info.anyUpdating &&
-    (!isFinite(duration) ||
-      duration <= 0 ||
-      cov.isComplete ||
-      (info.readyState === "ended" && cov.covered >= duration - 1.5));
-
-  if (alreadyComplete) {
-    saveMseCapturedTracks(video);
-    return;
-  }
-
-  // If DASH single-file Range URLs (e.g. Bilibili .m4s) are available and threads > 1,
-  // download them with multi-threaded Range requests and mux into one .mp4.
-  // Otherwise seamlessly fall back to MSE accelerated buffering!
+  // 2. DASH single-file Range URLs (e.g. Bilibili .m4s): download directly via Range
+  //    with configured thread count and lossless fMP4 mux, without touching playback.
+  // 3. Fallback for HLS / generic MSE: start on-demand recording from 0s, accelerate
+  //    buffering, save, and immediately free all captured chunks from RAM.
   tryDownloadDashMultiThreaded(video, info, function () {
-    startMseAcceleratedBuffering(video, info, cov);
+    startMseAcceleratedBuffering(video);
   });
 }
 
-function startMseAcceleratedBuffering(video, info, cov) {
+function startMseAcceleratedBuffering(video) {
   var capture = window.__vscCapture;
   var duration = video.duration;
-  // Not fully buffered yet -> accelerate buffering until complete, then save!
+
+  if (!capture || typeof capture.startRecording !== "function" || !capture.startRecording(video)) {
+    flashDownloadResult(video, "!", "Unable to start stream capture");
+    return;
+  }
+
   var origState = {
     currentTime: video.currentTime,
     paused: video.paused,
@@ -2233,10 +2226,10 @@ function startMseAcceleratedBuffering(video, info, cov) {
     playbackRate: video.playbackRate
   };
 
-  var lastBytes = info.totalBytes;
-  var lastCovered = cov.covered;
+  var lastBytes = 0;
+  var lastCovered = 0;
   var lastProgressAt = Date.now();
-  var lastSeekAt = 0;
+  var lastSeekAt = Date.now();
   var finished = false;
   var tickId = null;
 
@@ -2252,6 +2245,21 @@ function startMseAcceleratedBuffering(video, info, cov) {
       capture.restoreBuffer();
     } catch (e) {}
 
+    // Build & save before restoring playback (saveMseCapturedTracks frees chunks immediately)
+    if (shouldSave) {
+      saveMseCapturedTracks(video);
+    } else {
+      try {
+        capture.stopRecording(video);
+      } catch (e) {}
+      setDownloadButtonState(
+        video,
+        "idle",
+        "↓",
+        "Download video"
+      );
+    }
+
     // Restore player state cleanly
     try {
       video.muted = origState.muted;
@@ -2264,17 +2272,6 @@ function startMseAcceleratedBuffering(video, info, cov) {
         if (p && typeof p.catch === "function") p.catch(function () {});
       }
     } catch (e) {}
-
-    if (shouldSave) {
-      saveMseCapturedTracks(video);
-    } else {
-      setDownloadButtonState(
-        video,
-        "idle",
-        "↓",
-        "Download buffered video (accelerates buffering if incomplete)"
-      );
-    }
   }
 
   video.vsc.downloadJob = {
@@ -2286,15 +2283,16 @@ function startMseAcceleratedBuffering(video, info, cov) {
   setDownloadButtonState(
     video,
     "active",
-    cov.pct + "%",
-    "Accelerating buffer (" + cov.pct + "%)... Click again to save now"
+    "0%",
+    "Caching stream (0%)... Click again to save now"
   );
 
   try {
-    capture.boostBuffer(duration + 60);
+    capture.boostBuffer((isFinite(duration) && duration > 0 ? duration : 3600) + 60);
   } catch (e) {}
   try {
     video.muted = true;
+    video.currentTime = 0;
   } catch (e) {}
 
   tickId = setInterval(function () {
@@ -2302,11 +2300,7 @@ function startMseAcceleratedBuffering(video, info, cov) {
     var now = Date.now();
     var curInfo = capture.getCaptureInfo(video);
     var curDuration = video.duration;
-    var curRanges =
-      curInfo.trackCount > 1 || curInfo.capturedRanges.length
-        ? curInfo.capturedRanges
-        : getRangesFromVideoBuffered(video);
-    var curCov = analyzeCoverage(curRanges, curDuration);
+    var curCov = analyzeCoverage(curInfo.capturedRanges, curDuration);
 
     if (curInfo.totalBytes > lastBytes || curCov.covered > lastCovered + 0.25) {
       lastBytes = curInfo.totalBytes;
@@ -2318,11 +2312,12 @@ function startMseAcceleratedBuffering(video, info, cov) {
       video,
       "active",
       curCov.pct + "%",
-      "Accelerating buffer (" + curCov.pct + "%)... Click again to save now"
+      "Caching stream (" + curCov.pct + "%)... Click again to save now"
     );
 
     var done =
       !curInfo.anyUpdating &&
+      curInfo.totalBytes > 0 &&
       (curCov.isComplete ||
         (curInfo.readyState === "ended" && curCov.covered >= curDuration - 1.5));
 
@@ -2361,7 +2356,7 @@ function startMseAcceleratedBuffering(video, info, cov) {
 
     // Safety timeout: if completely stalled for 15s, save what we have.
     if (stalledMs > 15000) {
-      log("Accelerated buffering stalled for 15s; saving captured segments", 4);
+      log("On-demand caching stalled for 15s; saving captured segments", 4);
       finishAndRestore(true);
     }
   }, 400);

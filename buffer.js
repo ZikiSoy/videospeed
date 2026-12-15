@@ -590,6 +590,7 @@
       blobUrl: null,
       buffers: [],
       totalBytes: 0,
+      recording: false,
       createdAt: Date.now()
     };
     msMap.set(ms, msState);
@@ -601,6 +602,11 @@
   }
 
   function updateCapturedRanges(sb, sbState) {
+    if (!sbState.msState.recording) return;
+    if (sbState.skipNextUpdateEnd) {
+      sbState.skipNextUpdateEnd = false;
+      return;
+    }
     try {
       var b = sb.buffered;
       if (!b || !b.length) return;
@@ -668,10 +674,13 @@
               sourceBuffer: sbWaived,
               mimeType: mime,
               kind: detectKind(mime),
+              initChunks: [],
+              initHashes: new Set(),
               chunks: [],
               hashes: new Set(),
               totalBytes: 0,
               capturedRanges: [],
+              skipNextUpdateEnd: false,
               seq: 0
             };
             sbMap.set(sbWaived, sbState);
@@ -708,22 +717,44 @@
             var self = waive(this);
             try {
               var sbState = sbMap.get(self);
-              if (sbState && sbState.msState.totalBytes < MAX_CAPTURE_BYTES) {
-                var bytes = copyBytes(data);
-                if (bytes && bytes.length > 0) {
-                  var fp = fingerprintBytes(bytes);
-                  if (!sbState.hashes.has(fp)) {
-                    sbState.hashes.add(fp);
-                    var isMp4 = sbState.mimeType.toLowerCase().indexOf("mp4") !== -1;
-                    var mp4Info = isMp4 ? inspectMp4Chunk(bytes) : null;
-                    sbState.chunks.push({
-                      bytes: bytes,
-                      seq: sbState.seq++,
-                      isInit: mp4Info ? mp4Info.isInit : false,
-                      tfdt: mp4Info ? mp4Info.tfdt : null
-                    });
-                    sbState.totalBytes += bytes.length;
-                    sbState.msState.totalBytes += bytes.length;
+              if (sbState) {
+                var isMp4 = sbState.mimeType.toLowerCase().indexOf("mp4") !== -1;
+                if (!sbState.msState.recording) {
+                  // Idle mode: do NOT retain media chunks in RAM; only save tiny fMP4 init segments (ftyp/moov).
+                  var rawLen = data && typeof data.byteLength === "number" ? data.byteLength : 0;
+                  if (isMp4 && rawLen > 0 && rawLen <= 512 * 1024) {
+                    var initBytes = copyBytes(data);
+                    if (initBytes && initBytes.length > 0) {
+                      var initInfo = inspectMp4Chunk(initBytes);
+                      if (initInfo.isInit) {
+                        var initFp = fingerprintBytes(initBytes);
+                        if (!sbState.initHashes.has(initFp)) {
+                          sbState.initHashes.add(initFp);
+                          sbState.initChunks.push(initBytes);
+                          if (sbState.initChunks.length > 4) {
+                            sbState.initChunks.shift();
+                          }
+                        }
+                      }
+                    }
+                  }
+                } else if (sbState.msState.totalBytes < MAX_CAPTURE_BYTES) {
+                  // On-demand recording active (user clicked download)
+                  var bytes = copyBytes(data);
+                  if (bytes && bytes.length > 0) {
+                    var fp = fingerprintBytes(bytes);
+                    if (!sbState.hashes.has(fp)) {
+                      sbState.hashes.add(fp);
+                      var mp4Info = isMp4 ? inspectMp4Chunk(bytes) : null;
+                      sbState.chunks.push({
+                        bytes: bytes,
+                        seq: sbState.seq++,
+                        isInit: mp4Info ? mp4Info.isInit : false,
+                        tfdt: mp4Info ? mp4Info.tfdt : null
+                      });
+                      sbState.totalBytes += bytes.length;
+                      sbState.msState.totalBytes += bytes.length;
+                    }
                   }
                 }
               }
@@ -772,13 +803,13 @@
     if (src && blobUrlMap.has(src)) {
       return blobUrlMap.get(src);
     }
-    // Fallback: if video uses a blob: URL and only one MediaSource has data.
+    // Fallback: if video uses a blob: URL and a MediaSource has tracked buffers.
     if (src.indexOf("blob:") === 0) {
-      var withData = recentMsStates.filter(function (m) {
-        return m.totalBytes > 0;
+      var withBuffers = recentMsStates.filter(function (m) {
+        return m.buffers.length > 0;
       });
-      if (withData.length > 0) {
-        return withData[withData.length - 1];
+      if (withBuffers.length > 0) {
+        return withBuffers[withBuffers.length - 1];
       }
     }
     return null;
@@ -1163,12 +1194,44 @@
     return result;
   }
 
+  function clearSourceBufferForRecapture(sbState) {
+    try {
+      var sb = sbState.sourceBuffer;
+      if (!sb || typeof sb.remove !== "function") return;
+      var doRemove = function () {
+        try {
+          if (sb.updating) return;
+          var b = sb.buffered;
+          if (!b || !b.length) return;
+          var end = b.end(b.length - 1);
+          if (end > 0) {
+            sbState.skipNextUpdateEnd = true;
+            sb.remove(0, end + 1);
+          }
+        } catch (e) {
+          sbState.skipNextUpdateEnd = false;
+        }
+      };
+      if (sb.updating && typeof sb.addEventListener === "function") {
+        sb.addEventListener(
+          "updateend",
+          exportFunction(doRemove, window),
+          cloneInto({ once: true }, window)
+        );
+      } else {
+        doRemove();
+      }
+    } catch (e) {}
+  }
+
   window.__vscCapture = {
     getCaptureInfo: function (video) {
       var msState = findMsStateForVideo(video);
       if (!msState) {
         return {
+          hasMediaSource: false,
           hasCapture: false,
+          recording: false,
           readyState: "",
           totalBytes: 0,
           capturedRanges: [],
@@ -1183,6 +1246,9 @@
       var activeBuffers = msState.buffers.filter(function (b) {
         return b.chunks.length > 0;
       });
+      var mediaBuffers = msState.buffers.filter(function (b) {
+        return b.kind === "video" || b.kind === "audio";
+      });
       var anyUpdating = false;
       for (var i = 0; i < msState.buffers.length; i++) {
         try {
@@ -1193,13 +1259,71 @@
         } catch (e) {}
       }
       return {
+        hasMediaSource: msState.buffers.length > 0,
         hasCapture: activeBuffers.length > 0,
+        recording: Boolean(msState.recording),
         readyState: readyState,
         totalBytes: msState.totalBytes,
         capturedRanges: getCapturedRangesForMs(msState),
-        trackCount: activeBuffers.length,
+        trackCount: mediaBuffers.length || msState.buffers.length,
         anyUpdating: anyUpdating
       };
+    },
+    startRecording: function (video) {
+      var msState = findMsStateForVideo(video);
+      if (!msState) return false;
+      msState.totalBytes = 0;
+      for (var i = 0; i < msState.buffers.length; i++) {
+        var b = msState.buffers[i];
+        b.chunks = [];
+        b.hashes.clear();
+        b.totalBytes = 0;
+        b.capturedRanges = [];
+        b.seq = 0;
+        b.skipNextUpdateEnd = false;
+        // Seed with tiny init segment(s) captured earlier so ftyp/moov is always present
+        for (var j = 0; j < b.initChunks.length; j++) {
+          var initBytes = b.initChunks[j];
+          b.hashes.add(fingerprintBytes(initBytes));
+          b.chunks.push({
+            bytes: initBytes,
+            seq: b.seq++,
+            isInit: true,
+            tfdt: null
+          });
+          b.totalBytes += initBytes.length;
+          msState.totalBytes += initBytes.length;
+        }
+      }
+      msState.recording = true;
+      for (var k = 0; k < msState.buffers.length; k++) {
+        clearSourceBufferForRecapture(msState.buffers[k]);
+      }
+      // If hls.js is tracked, kick-start load from 0
+      for (var p = 0; p < players.length; p++) {
+        if (players[p].adapter === HLS && typeof players[p].inst.startLoad === "function") {
+          try {
+            players[p].inst.startLoad(0);
+          } catch (e) {}
+        }
+      }
+      log("started on-demand MSE recording");
+      return true;
+    },
+    stopRecording: function (video) {
+      var msState = findMsStateForVideo(video);
+      if (!msState) return;
+      msState.recording = false;
+      msState.totalBytes = 0;
+      for (var i = 0; i < msState.buffers.length; i++) {
+        var b = msState.buffers[i];
+        b.chunks = [];
+        b.hashes.clear();
+        b.totalBytes = 0;
+        b.capturedRanges = [];
+        b.skipNextUpdateEnd = false;
+      }
+      log("stopped on-demand MSE recording and freed chunks");
     },
     buildBlobs: function (video) {
       var msState = findMsStateForVideo(video);
