@@ -434,7 +434,10 @@ function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, ctx, attem
           return readLoop();
         });
       }
-      return readLoop();
+      return readLoop().catch(function (streamErr) {
+        if (got > 0 && onDeltaBytes) onDeltaBytes(-got);
+        throw streamErr;
+      });
     })
     .catch(function (err) {
       if (signal && signal.aborted) throw err;
@@ -459,14 +462,18 @@ function downloadUrlMultiThreaded(
   onDeltaBytes,
   useOpfs,
   prefix,
-  ctx
+  ctx,
+  onWorkerDone
 ) {
   var firstLen = firstBytes ? firstBytes.byteLength : 0;
-  if (onDeltaBytes && firstLen > 0) onDeltaBytes(firstLen);
+  if (onDeltaBytes && firstLen > 0) onDeltaBytes(firstLen, 0);
 
   var opfsApi = useOpfs && VscMuxer && VscMuxer.opfs ? VscMuxer.opfs : null;
 
   if (firstLen >= totalSize) {
+    if (onWorkerDone) {
+      for (var fi = 0; fi < threads; fi++) onWorkerDone(fi);
+    }
     if (opfsApi) {
       return opfsApi.createTempFile(prefix || "range").then(function (temp) {
         if (!temp) return { mode: "memory", chunks: [firstBytes] };
@@ -533,12 +540,20 @@ function downloadUrlMultiThreaded(
       actualOpfs && firstLen > 0 ? opfsApi.write(temp.writable, firstBytes, 0) : Promise.resolve();
     var nextIdx = 0;
 
-    function runWorker() {
+    function runWorker(workerIdx) {
       if (localSignal && localSignal.aborted) return Promise.reject(new Error("Aborted"));
-      if (nextIdx >= tasks.length) return Promise.resolve();
+      if (nextIdx >= tasks.length) {
+        if (onWorkerDone) onWorkerDone(workerIdx);
+        return Promise.resolve();
+      }
       var idx = nextIdx++;
       var task = tasks[idx];
-      return fetchSingleRangeChunk(url, task.start, task.end, localSignal, onDeltaBytes, ctx, 0).then(
+      var onChunkDelta = onDeltaBytes
+        ? function (delta) {
+            onDeltaBytes(delta, workerIdx);
+          }
+        : null;
+      return fetchSingleRangeChunk(url, task.start, task.end, localSignal, onChunkDelta, ctx, 0).then(
         function (bytes) {
           if (localSignal && localSignal.aborted) throw new Error("Aborted");
           if (actualOpfs) {
@@ -546,10 +561,12 @@ function downloadUrlMultiThreaded(
               if (localSignal && localSignal.aborted) return;
               return opfsApi.write(temp.writable, bytes, task.start);
             });
-            return writeChain.then(runWorker);
+            return writeChain.then(function () {
+              return runWorker(workerIdx);
+            });
           }
           memResults[idx] = bytes;
-          return runWorker();
+          return runWorker(workerIdx);
         }
       );
     }
@@ -557,7 +574,10 @@ function downloadUrlMultiThreaded(
     var workerCount = Math.min(threads, tasks.length);
     var workers = [];
     for (var w = 0; w < workerCount; w++) {
-      workers.push(runWorker());
+      workers.push(runWorker(w));
+    }
+    for (var idleW = workerCount; idleW < threads; idleW++) {
+      if (onWorkerDone) onWorkerDone(idleW);
     }
 
     return Promise.all(workers)
@@ -886,9 +906,276 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, ctx, attempt) {
     });
 }
 
+// --- Background job registry & live popup broadcaster -----------------------
+
+var bgJobs = new Map(); // jobId -> jobRecord
+var bgJobSeq = 0;
+var popupPorts = new Set();
+var popupBroadcastTimer = null;
+
+function computeLiveSpeed(rec) {
+  if (!rec || rec.status !== "running") return 0;
+  var now = Date.now();
+  var cutoff = now - 2000;
+  var samples = rec._speedSamples;
+  while (samples.length && samples[0].t < cutoff) {
+    samples.shift();
+  }
+  if (!samples.length) return 0;
+  var sum = 0;
+  for (var i = 0; i < samples.length; i++) {
+    sum += samples[i].bytes;
+  }
+  var spanMs =
+    samples.length > 1
+      ? Math.max(250, now - samples[0].t)
+      : Math.max(250, now - rec.startedAt);
+  return Math.round((sum * 1000) / spanMs);
+}
+
+function serializeJob(rec) {
+  return {
+    id: rec.id,
+    kind: rec.kind,
+    title: rec.title,
+    status: rec.status,
+    statusText: rec.statusText,
+    pct: rec.pct,
+    downloadedBytes: rec.downloadedBytes,
+    totalBytes: rec.totalBytes,
+    completedSegs: rec.completedSegs,
+    totalSegs: rec.totalSegs,
+    speedBps: computeLiveSpeed(rec),
+    startedAt: rec.startedAt,
+    finishedAt: rec.finishedAt,
+    threads: rec.threads.map(function (t) {
+      return {
+        index: t.index,
+        track: t.track,
+        bytes: t.bytes,
+        segs: t.segs,
+        targetBytes: t.targetBytes,
+        targetSegs: t.targetSegs,
+        active: t.active
+      };
+    })
+  };
+}
+
+function getAllJobsSnapshot() {
+  var list = [];
+  bgJobs.forEach(function (rec) {
+    list.push(serializeJob(rec));
+  });
+  // Active jobs first (newest first), then finished jobs (newest first)
+  list.sort(function (a, b) {
+    var aActive = a.status === "running" || a.status === "muxing" ? 1 : 0;
+    var bActive = b.status === "running" || b.status === "muxing" ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return b.startedAt - a.startedAt;
+  });
+  return list;
+}
+
+function updateActionBadge() {
+  if (!chrome.browserAction || typeof chrome.browserAction.setBadgeText !== "function") return;
+  var activeCount = 0;
+  bgJobs.forEach(function (rec) {
+    if (rec.status === "running" || rec.status === "muxing") activeCount++;
+  });
+  try {
+    chrome.browserAction.setBadgeText({ text: activeCount > 0 ? String(activeCount) : "" });
+    if (activeCount > 0 && typeof chrome.browserAction.setBadgeBackgroundColor === "function") {
+      chrome.browserAction.setBadgeBackgroundColor({ color: "#2563eb" });
+    }
+  } catch (e) {}
+}
+
+function broadcastJobsNow() {
+  if (popupBroadcastTimer) {
+    clearTimeout(popupBroadcastTimer);
+    popupBroadcastTimer = null;
+  }
+  if (!popupPorts.size) return;
+  var snapshot = getAllJobsSnapshot();
+  popupPorts.forEach(function (p) {
+    try {
+      p.postMessage({ type: "jobs", jobs: snapshot });
+    } catch (e) {
+      popupPorts.delete(p);
+    }
+  });
+}
+
+function scheduleJobsBroadcast() {
+  if (!popupPorts.size || popupBroadcastTimer) return;
+  popupBroadcastTimer = setTimeout(broadcastJobsNow, 150);
+}
+
+function trimFinishedJobs() {
+  var finished = [];
+  bgJobs.forEach(function (rec) {
+    if (rec.status !== "running" && rec.status !== "muxing") {
+      finished.push(rec);
+    }
+  });
+  if (finished.length <= 5) return;
+  finished.sort(function (a, b) {
+    return (b.finishedAt || b.startedAt) - (a.finishedAt || a.startedAt);
+  });
+  for (var i = 5; i < finished.length; i++) {
+    bgJobs.delete(finished[i].id);
+  }
+}
+
+function createJobTracker(job, controller, emitToPage) {
+  var id = "job_" + Date.now() + "_" + ++bgJobSeq;
+  var rec = {
+    id: id,
+    kind: String(job.kind || "direct"),
+    title: sanitizeFilename(job.title || "video"),
+    status: "running",
+    statusText: "Starting...",
+    pct: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    completedSegs: 0,
+    totalSegs: 0,
+    speedBps: 0,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    threads: [],
+    _speedSamples: [], // [{ t, bytes }]
+    _ended: false,
+    cancel: function (fromPage) {
+      if (rec._ended) return;
+      rec._ended = true;
+      rec.status = "cancelled";
+      rec.statusText = "Cancelled";
+      rec.finishedAt = Date.now();
+      for (var i = 0; i < rec.threads.length; i++) {
+        rec.threads[i].active = false;
+      }
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (e) {}
+      }
+      if (!fromPage && emitToPage) {
+        emitToPage({ type: "cancelled" });
+      }
+      trimFinishedJobs();
+      updateActionBadge();
+      broadcastJobsNow();
+    }
+  };
+
+  bgJobs.set(id, rec);
+  updateActionBadge();
+  broadcastJobsNow();
+
+  function updateSpeed(deltaBytes) {
+    var now = Date.now();
+    if (deltaBytes > 0) {
+      rec._speedSamples.push({ t: now, bytes: deltaBytes });
+    }
+    var cutoff = now - 1500;
+    while (rec._speedSamples.length && rec._speedSamples[0].t < cutoff) {
+      rec._speedSamples.shift();
+    }
+    var sum = 0;
+    for (var i = 0; i < rec._speedSamples.length; i++) {
+      sum += rec._speedSamples[i].bytes;
+    }
+    var spanMs =
+      rec._speedSamples.length > 1
+        ? Math.max(250, now - rec._speedSamples[0].t)
+        : Math.max(250, now - rec.startedAt);
+    rec.speedBps = Math.round((sum * 1000) / spanMs);
+  }
+
+  return {
+    id: id,
+    record: rec,
+    initThreads: function (specs, totalBytes, totalSegs) {
+      if (rec._ended) return;
+      rec.totalBytes = totalBytes || 0;
+      rec.totalSegs = totalSegs || 0;
+      rec.threads = specs.map(function (s, idx) {
+        return {
+          index: idx,
+          track: s.track || "main",
+          bytes: 0,
+          segs: 0,
+          targetBytes: s.targetBytes || 0,
+          targetSegs: s.targetSegs || 0,
+          active: true
+        };
+      });
+      broadcastJobsNow();
+    },
+    addThreadProgress: function (threadIdx, deltaBytes, deltaSegs, statusText, pct) {
+      if (rec._ended) return;
+      var t = rec.threads[threadIdx];
+      if (t) {
+        if (deltaBytes) t.bytes = Math.max(0, t.bytes + deltaBytes);
+        if (deltaSegs > 0) t.segs += deltaSegs;
+      }
+      if (deltaBytes) {
+        rec.downloadedBytes = Math.max(0, rec.downloadedBytes + deltaBytes);
+        if (deltaBytes > 0) updateSpeed(deltaBytes);
+      }
+      if (deltaSegs > 0) {
+        rec.completedSegs += deltaSegs;
+      }
+      if (typeof pct === "number") rec.pct = pct;
+      if (statusText) rec.statusText = statusText;
+      scheduleJobsBroadcast();
+    },
+    setThreadDone: function (threadIdx) {
+      if (rec._ended) return;
+      var t = rec.threads[threadIdx];
+      if (t) {
+        t.active = false;
+        scheduleJobsBroadcast();
+      }
+    },
+    setPhase: function (status, statusText, pct) {
+      if (rec._ended) return;
+      rec.status = status;
+      if (statusText) rec.statusText = statusText;
+      if (typeof pct === "number") rec.pct = pct;
+      updateActionBadge();
+      broadcastJobsNow();
+    },
+    finish: function (status, statusText) {
+      if (rec._ended) return;
+      rec._ended = true;
+      rec.status = status;
+      rec.statusText = statusText || status;
+      rec.finishedAt = Date.now();
+      if (status === "done") rec.pct = 100;
+      for (var i = 0; i < rec.threads.length; i++) {
+        rec.threads[i].active = false;
+      }
+      trimFinishedJobs();
+      updateActionBadge();
+      broadcastJobsNow();
+    },
+    dismiss: function () {
+      if (rec._ended) return;
+      rec._ended = true;
+      bgJobs.delete(id);
+      updateActionBadge();
+      broadcastJobsNow();
+    },
+    cancel: rec.cancel
+  };
+}
+
 // --- Job runners (HLS, DASH, Direct) ----------------------------------------
 
-function runDirectJob(job, signal, emit) {
+function runDirectJob(job, signal, emit, tracker) {
   var threads = Math.max(1, Math.min(16, Number(job.threads) || 4));
   var title = sanitizeFilename(job.title || "video");
   var ext = job.ext || "mp4";
@@ -901,12 +1188,14 @@ function runDirectJob(job, signal, emit) {
     text: startTag,
     title: "Starting background download (" + threads + " threads)... Click to cancel"
   });
+  if (tracker) tracker.setPhase("running", "Probing range...", 0);
 
   return probeRangeSupport(job.url, 0, signal, ctx)
     .then(function (probe) {
       if (signal && signal.aborted) throw new Error("Aborted");
       if (!probe || !probe.supported || !probe.totalSize) {
         return saveUrlViaDownloadsApi(job.url, title + "." + ext).then(function (r) {
+          if (tracker) tracker.finish("done", "Saved: " + r.filename);
           emit({ type: "done", filename: r.filename });
         });
       }
@@ -914,17 +1203,30 @@ function runDirectJob(job, signal, emit) {
       var downloaded = 0;
       var totalSize = probe.totalSize;
       var lastEmitAt = 0;
-      function onDelta(delta) {
-        downloaded += delta;
+      if (tracker) {
+        var specs = [];
+        var perTarget = Math.ceil(totalSize / threads);
+        for (var ti = 0; ti < threads; ti++) {
+          specs.push({ track: "main", targetBytes: perTarget, targetSegs: 0 });
+        }
+        tracker.initThreads(specs, totalSize, 0);
+      }
+
+      function onDelta(delta, workerIdx) {
+        downloaded = Math.max(0, downloaded + delta);
+        var pct = Math.min(99, Math.round((downloaded / totalSize) * 100));
+        var tag = (threads > 1 ? threads + "× " : "") + pct + "%";
+        if (tracker) {
+          tracker.addThreadProgress(workerIdx || 0, delta, 0, tag, pct);
+        }
         var now = Date.now();
         if (now - lastEmitAt < 120 && downloaded < totalSize) return;
         lastEmitAt = now;
-        var pct = Math.min(99, Math.round((downloaded / totalSize) * 100));
         var mbDone = (downloaded / (1024 * 1024)).toFixed(1);
         var mbTot = (totalSize / (1024 * 1024)).toFixed(1);
         emit({
           type: "progress",
-          text: (threads > 1 ? threads + "× " : "") + pct + "%",
+          text: tag,
           title:
             "Background downloading (" +
             threads +
@@ -947,7 +1249,10 @@ function runDirectJob(job, signal, emit) {
         onDelta,
         useOpfs,
         "direct",
-        ctx
+        ctx,
+        function (wIdx) {
+          if (tracker) tracker.setThreadDone(wIdx);
+        }
       ).then(function (res) {
         if (signal && signal.aborted) {
           if (res.mode === "opfs" && VscMuxer && VscMuxer.opfs) VscMuxer.opfs.removeFile(res.name);
@@ -960,6 +1265,7 @@ function runDirectJob(job, signal, emit) {
         if (res.chunks) res.chunks.length = 0;
         var opfsNames = res.mode === "opfs" ? [res.name] : [];
         return saveBlobViaDownloadsApi(fileOrBlob, title + "." + ext, opfsNames).then(function (r) {
+          if (tracker) tracker.finish("done", "Saved: " + r.filename);
           emit({ type: "done", filename: r.filename });
         });
       });
@@ -969,16 +1275,18 @@ function runDirectJob(job, signal, emit) {
       // Fallback to browser native download for direct URLs
       return saveUrlViaDownloadsApi(job.url, title + "." + ext).then(
         function (r) {
+          if (tracker) tracker.finish("done", "Saved: " + r.filename);
           emit({ type: "done", filename: r.filename });
         },
         function (e2) {
+          if (tracker) tracker.finish("error", String(e2 || err));
           emit({ type: "error", error: String(e2 || err) });
         }
       );
     });
 }
 
-function runDashJob(job, signal, emit) {
+function runDashJob(job, signal, emit, tracker) {
   var threads = Math.max(1, Math.min(16, Number(job.threads) || 4));
   var title = sanitizeFilename(job.title || "video");
   var ctx = { referer: job.referer || "", origin: job.origin || "" };
@@ -992,6 +1300,7 @@ function runDashJob(job, signal, emit) {
     text: startTag,
     title: "Probing DASH stream (" + threads + " threads)... Click to cancel"
   });
+  if (tracker) tracker.setPhase("running", "Probing DASH...", 0);
 
   var probes = [probeRangeSupport(videoTrack.url, videoTrack.totalSize, signal, ctx)];
   if (audioTrack) {
@@ -1004,10 +1313,12 @@ function runDashJob(job, signal, emit) {
       var vProbe = res[0];
       var aProbe = res[1] || null;
       if (!vProbe || !vProbe.supported || !vProbe.totalSize || vProbe.totalSize < 512 * 1024) {
+        if (tracker) tracker.dismiss();
         emit({ type: "fallback", reason: "DASH video track does not support full-file Range" });
         return;
       }
       if (audioTrack && (!aProbe || !aProbe.supported || !aProbe.totalSize)) {
+        if (tracker) tracker.dismiss();
         emit({ type: "fallback", reason: "DASH audio track does not support full-file Range" });
         return;
       }
@@ -1015,32 +1326,53 @@ function runDashJob(job, signal, emit) {
       var totalBytes = vProbe.totalSize + (aProbe ? aProbe.totalSize : 0);
       var downloaded = 0;
       var lastEmitAt = 0;
-      function onDelta(delta) {
-        downloaded += delta;
-        var now = Date.now();
-        if (now - lastEmitAt < 120 && downloaded < totalBytes) return;
-        lastEmitAt = now;
-        var pct = Math.min(99, Math.round((downloaded / totalBytes) * 100));
-        var mbDone = (downloaded / (1024 * 1024)).toFixed(1);
-        var mbTot = (totalBytes / (1024 * 1024)).toFixed(1);
-        emit({
-          type: "progress",
-          text: (threads > 1 ? threads + "× " : "") + pct + "%",
-          title:
-            "Background DASH (" +
-            threads +
-            " threads): " +
-            mbDone +
-            " / " +
-            mbTot +
-            " MB (" +
-            pct +
-            "%)... Click to cancel"
-        });
-      }
-
       var vThreads = audioTrack ? Math.max(1, threads - 1) : threads;
       var aThreads = audioTrack ? Math.max(1, Math.min(2, threads)) : 0;
+
+      if (tracker) {
+        var specs = [];
+        var vPer = Math.ceil(vProbe.totalSize / vThreads);
+        for (var vi = 0; vi < vThreads; vi++) {
+          specs.push({ track: audioTrack ? "video" : "main", targetBytes: vPer, targetSegs: 0 });
+        }
+        if (audioTrack && aProbe) {
+          var aPer = Math.ceil(aProbe.totalSize / aThreads);
+          for (var ai = 0; ai < aThreads; ai++) {
+            specs.push({ track: "audio", targetBytes: aPer, targetSegs: 0 });
+          }
+        }
+        tracker.initThreads(specs, totalBytes, 0);
+      }
+
+      function makeOnDelta(threadOffset) {
+        return function (delta, workerIdx) {
+          downloaded = Math.max(0, downloaded + delta);
+          var pct = Math.min(99, Math.round((downloaded / totalBytes) * 100));
+          var tag = (threads > 1 ? threads + "× " : "") + pct + "%";
+          if (tracker) {
+            tracker.addThreadProgress(threadOffset + (workerIdx || 0), delta, 0, tag, pct);
+          }
+          var now = Date.now();
+          if (now - lastEmitAt < 120 && downloaded < totalBytes) return;
+          lastEmitAt = now;
+          var mbDone = (downloaded / (1024 * 1024)).toFixed(1);
+          var mbTot = (totalBytes / (1024 * 1024)).toFixed(1);
+          emit({
+            type: "progress",
+            text: tag,
+            title:
+              "Background DASH (" +
+              threads +
+              " threads): " +
+              mbDone +
+              " / " +
+              mbTot +
+              " MB (" +
+              pct +
+              "%)... Click to cancel"
+          });
+        };
+      }
 
       var downloads = [
         downloadUrlMultiThreaded(
@@ -1049,10 +1381,13 @@ function runDashJob(job, signal, emit) {
           vProbe.firstBytes,
           vThreads,
           signal,
-          onDelta,
+          makeOnDelta(0),
           useOpfs,
           "dash_v",
-          ctx
+          ctx,
+          function (wIdx) {
+            if (tracker) tracker.setThreadDone(wIdx);
+          }
         )
       ];
       if (audioTrack && aProbe) {
@@ -1063,10 +1398,13 @@ function runDashJob(job, signal, emit) {
             aProbe.firstBytes,
             aThreads,
             signal,
-            onDelta,
+            makeOnDelta(vThreads),
             useOpfs,
             "dash_a",
-            ctx
+            ctx,
+            function (wIdx) {
+              if (tracker) tracker.setThreadDone(vThreads + wIdx);
+            }
           )
         );
       }
@@ -1085,6 +1423,7 @@ function runDashJob(job, signal, emit) {
 
         if (aRes) {
           emit({ type: "progress", text: "Mux", title: "Merging video & audio..." });
+          if (tracker) tracker.setPhase("muxing", "Muxing video & audio...", 99);
           var saveSeparateDash = function () {
             var vFile =
               vRes.mode === "opfs"
@@ -1108,6 +1447,7 @@ function runDashJob(job, signal, emit) {
                 aRes.mode === "opfs" ? [aRes.name] : []
               )
             ]).then(function () {
+              if (tracker) tracker.finish("done", "Saved: " + title);
               emit({ type: "done", filename: title });
             });
           };
@@ -1125,6 +1465,7 @@ function runDashJob(job, signal, emit) {
                 VscMuxer.opfs.removeFile(aRes.name);
                 return saveBlobViaDownloadsApi(muxed.file, title + ".mp4", [muxed.name]).then(
                   function (r) {
+                    if (tracker) tracker.finish("done", "Saved: " + r.filename);
                     emit({ type: "done", filename: r.filename });
                   }
                 );
@@ -1139,6 +1480,7 @@ function runDashJob(job, signal, emit) {
               vRes.chunks.length = 0;
               aRes.chunks.length = 0;
               return saveBlobViaDownloadsApi(muxedBlob, title + ".mp4", []).then(function (r) {
+                if (tracker) tracker.finish("done", "Saved: " + r.filename);
                 emit({ type: "done", filename: r.filename });
               });
             }
@@ -1154,17 +1496,19 @@ function runDashJob(job, signal, emit) {
         if (vRes.chunks) vRes.chunks.length = 0;
         var opfsNames = vRes.mode === "opfs" ? [vRes.name] : [];
         return saveBlobViaDownloadsApi(singleFile, title + "." + ext, opfsNames).then(function (r) {
+          if (tracker) tracker.finish("done", "Saved: " + r.filename);
           emit({ type: "done", filename: r.filename });
         });
       });
     })
     .catch(function (err) {
       if (signal && signal.aborted) return;
+      if (tracker) tracker.dismiss();
       emit({ type: "fallback", reason: String(err) });
     });
 }
 
-function runHlsJob(job, signal, emit) {
+function runHlsJob(job, signal, emit, tracker) {
   var threads = Math.max(1, Math.min(16, Number(job.threads) || 4));
   var title = sanitizeFilename(job.title || "video");
   var ctx = { referer: job.referer || "", origin: job.origin || "" };
@@ -1172,6 +1516,7 @@ function runHlsJob(job, signal, emit) {
   var playlists = job.playlists || [];
 
   if (!playlists.length) {
+    if (tracker) tracker.dismiss();
     emit({ type: "fallback", reason: "No HLS playlists provided" });
     return Promise.resolve();
   }
@@ -1182,6 +1527,7 @@ function runHlsJob(job, signal, emit) {
     text: startTag,
     title: "Resolving HLS playlist (" + threads + " threads)... Click to cancel"
   });
+  if (tracker) tracker.setPhase("running", "Resolving playlist...", 0);
 
   function loadPlaylistText(item) {
     if (item.text) return Promise.resolve({ url: item.url, text: item.text });
@@ -1230,7 +1576,7 @@ function runHlsJob(job, signal, emit) {
     });
   }
 
-  function downloadHlsTrack(media, trackThreads, opfsApi, prefix, onSegDone) {
+  function downloadHlsTrack(media, trackThreads, opfsApi, prefix, onSegDone, onWorkerDone) {
     var segments = media.segments;
     var totalSegs = segments.length;
     var ext = media.ext || "ts";
@@ -1278,9 +1624,12 @@ function runHlsJob(job, signal, emit) {
         }
       }
 
-      function runWorker() {
+      function runWorker(workerIdx) {
         if (localSignal && localSignal.aborted) return Promise.reject(new Error("Aborted"));
-        if (nextIdx >= totalSegs) return Promise.resolve();
+        if (nextIdx >= totalSegs) {
+          if (onWorkerDone) onWorkerDone(workerIdx);
+          return Promise.resolve();
+        }
         var idx = nextIdx++;
         return fetchHlsSegmentBytes(segments[idx], keyCache, localSignal, ctx, 0).then(function (bytes) {
           if (localSignal && localSignal.aborted) throw new Error("Aborted");
@@ -1291,25 +1640,30 @@ function runHlsJob(job, signal, emit) {
           if (ext === "ts" && !segIsFmp4) {
             bytes = stripTsLeadingGarbage(bytes);
           }
-          if (onSegDone) onSegDone();
+          if (onSegDone) onSegDone(bytes.byteLength, workerIdx);
 
           if (actualOpfs) {
             pending.set(idx, bytes);
             flushOrderedToOpfs();
             if (pending.size > trackThreads * 2) {
-              return writeChain.then(runWorker);
+              return writeChain.then(function () {
+                return runWorker(workerIdx);
+              });
             }
           } else {
             memResults[idx] = bytes;
           }
-          return runWorker();
+          return runWorker(workerIdx);
         });
       }
 
       var workerCount = Math.min(trackThreads, totalSegs);
       var workers = [];
       for (var w = 0; w < workerCount; w++) {
-        workers.push(runWorker());
+        workers.push(runWorker(w));
+      }
+      for (var idleW = workerCount; idleW < trackThreads; idleW++) {
+        if (onWorkerDone) onWorkerDone(idleW);
       }
 
       return Promise.all(workers)
@@ -1362,14 +1716,17 @@ function runHlsJob(job, signal, emit) {
         !vMedia.segments ||
         !vMedia.segments.length
       ) {
+        if (tracker) tracker.dismiss();
         emit({ type: "fallback", reason: "Unsupported or empty HLS playlist" });
         return;
       }
       if (aMedia && aMedia.unsupportedEncryption) {
+        if (tracker) tracker.dismiss();
         emit({ type: "fallback", reason: "Unsupported HLS audio encryption" });
         return;
       }
       if (!vMedia.hasEndList && !vMedia.isVod && vMedia.segments.length < 3) {
+        if (tracker) tracker.dismiss();
         emit({ type: "fallback", reason: "Live HLS playlist" });
         return;
       }
@@ -1378,36 +1735,63 @@ function runHlsJob(job, signal, emit) {
       var totalSegs = vMedia.segments.length + (aMedia ? aMedia.segments.length : 0);
       var completedSegs = 0;
       var lastEmitAt = 0;
-
-      function onSegDone() {
-        completedSegs++;
-        var now = Date.now();
-        if (now - lastEmitAt < 100 && completedSegs < totalSegs) return;
-        lastEmitAt = now;
-        var pct = Math.min(99, Math.round((completedSegs / totalSegs) * 100));
-        var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
-        emit({
-          type: "progress",
-          text: tag,
-          title:
-            "Background HLS (" +
-            threads +
-            " threads): " +
-            completedSegs +
-            "/" +
-            totalSegs +
-            " segments (" +
-            pct +
-            "%)... Click to cancel"
-        });
-      }
-
       var vThreads = aMedia ? Math.max(1, Math.ceil((threads * 2) / 3)) : threads;
       var aThreads = aMedia ? Math.max(1, threads - vThreads) : 0;
 
-      var tasks = [downloadHlsTrack(vMedia, vThreads, opfsApi, "hls_v", onSegDone)];
+      if (tracker) {
+        var hlsSpecs = [];
+        var vSegTarget = Math.max(1, Math.ceil(vMedia.segments.length / vThreads));
+        for (var hi = 0; hi < vThreads; hi++) {
+          hlsSpecs.push({ track: aMedia ? "video" : "main", targetBytes: 0, targetSegs: vSegTarget });
+        }
+        if (aMedia) {
+          var aSegTarget = Math.max(1, Math.ceil(aMedia.segments.length / aThreads));
+          for (var ha = 0; ha < aThreads; ha++) {
+            hlsSpecs.push({ track: "audio", targetBytes: 0, targetSegs: aSegTarget });
+          }
+        }
+        tracker.initThreads(hlsSpecs, 0, totalSegs);
+      }
+
+      function makeOnSegDone(threadOffset) {
+        return function (segBytesLen, workerIdx) {
+          completedSegs++;
+          var pct = Math.min(99, Math.round((completedSegs / totalSegs) * 100));
+          var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
+          if (tracker) {
+            tracker.addThreadProgress(threadOffset + (workerIdx || 0), segBytesLen || 0, 1, tag, pct);
+          }
+          var now = Date.now();
+          if (now - lastEmitAt < 100 && completedSegs < totalSegs) return;
+          lastEmitAt = now;
+          emit({
+            type: "progress",
+            text: tag,
+            title:
+              "Background HLS (" +
+              threads +
+              " threads): " +
+              completedSegs +
+              "/" +
+              totalSegs +
+              " segments (" +
+              pct +
+              "%)... Click to cancel"
+          });
+        };
+      }
+
+      var tasks = [
+        downloadHlsTrack(vMedia, vThreads, opfsApi, "hls_v", makeOnSegDone(0), function (wIdx) {
+          if (tracker) tracker.setThreadDone(wIdx);
+        })
+      ];
       if (aMedia) {
-        tasks.push(downloadHlsTrack(aMedia, aThreads, opfsApi, "hls_a", onSegDone));
+        tasks.push(
+          downloadHlsTrack(aMedia, aThreads, opfsApi, "hls_a", makeOnSegDone(vThreads), function (wIdx) {
+            if (tracker) tracker.setThreadDone(vThreads + wIdx);
+          })
+        );
       }
 
       return Promise.all(tasks).then(function (results) {
@@ -1421,6 +1805,7 @@ function runHlsJob(job, signal, emit) {
 
         if (aRes) {
           emit({ type: "progress", text: "Mux", title: "Merging HLS video & audio..." });
+          if (tracker) tracker.setPhase("muxing", "Muxing HLS video & audio...", 99);
           var aExt = aRes.ext === "mp4" ? "m4a" : aRes.ext || "m4a";
           var saveSeparateHls = function () {
             var vFile =
@@ -1447,6 +1832,7 @@ function runHlsJob(job, signal, emit) {
                 aRes.mode === "opfs" ? [aRes.name] : []
               )
             ]).then(function () {
+              if (tracker) tracker.finish("done", "Saved: " + title);
               emit({ type: "done", filename: title });
             });
           };
@@ -1464,6 +1850,7 @@ function runHlsJob(job, signal, emit) {
                 opfsApi.removeFile(aRes.name);
                 return saveBlobViaDownloadsApi(muxed.file, title + ".mp4", [muxed.name]).then(
                   function (r) {
+                    if (tracker) tracker.finish("done", "Saved: " + r.filename);
                     emit({ type: "done", filename: r.filename });
                   }
                 );
@@ -1478,6 +1865,7 @@ function runHlsJob(job, signal, emit) {
               vRes.chunks.length = 0;
               aRes.chunks.length = 0;
               return saveBlobViaDownloadsApi(muxedBlob, title + ".mp4", []).then(function (r) {
+                if (tracker) tracker.finish("done", "Saved: " + r.filename);
                 emit({ type: "done", filename: r.filename });
               });
             }
@@ -1494,6 +1882,7 @@ function runHlsJob(job, signal, emit) {
         var opfsNames = vRes.mode === "opfs" ? [vRes.name] : [];
         return saveBlobViaDownloadsApi(singleFile, title + "." + finalExt, opfsNames).then(
           function (r) {
+            if (tracker) tracker.finish("done", "Saved: " + r.filename);
             emit({ type: "done", filename: r.filename });
           }
         );
@@ -1501,6 +1890,7 @@ function runHlsJob(job, signal, emit) {
     })
     .catch(function (err) {
       if (signal && signal.aborted) return;
+      if (tracker) tracker.dismiss();
       emit({ type: "fallback", reason: String(err) });
     });
 }
@@ -1508,11 +1898,43 @@ function runHlsJob(job, signal, emit) {
 // --- Runtime port & legacy message listeners --------------------------------
 
 chrome.runtime.onConnect.addListener(function (port) {
-  if (!port || port.name !== "vsc-bg-download") return;
+  if (!port) return;
+
+  if (port.name === "vsc-popup") {
+    popupPorts.add(port);
+    try {
+      port.postMessage({ type: "jobs", jobs: getAllJobsSnapshot() });
+    } catch (e) {
+      popupPorts.delete(port);
+      return;
+    }
+    port.onDisconnect.addListener(function () {
+      popupPorts.delete(port);
+    });
+    port.onMessage.addListener(function (msg) {
+      if (!msg) return;
+      if (msg.type === "cancelJob" && msg.id) {
+        var rec = bgJobs.get(msg.id);
+        if (rec) rec.cancel(false);
+      } else if (msg.type === "clearFinished") {
+        bgJobs.forEach(function (rec, id) {
+          if (rec.status !== "running" && rec.status !== "muxing") {
+            bgJobs.delete(id);
+          }
+        });
+        updateActionBadge();
+        broadcastJobsNow();
+      }
+    });
+    return;
+  }
+
+  if (port.name !== "vsc-bg-download") return;
   var connected = true;
   var controller = typeof AbortController === "function" ? new AbortController() : null;
   var signal = controller ? controller.signal : null;
   var started = false;
+  var tracker = null;
 
   function emit(msg) {
     if (!connected) return;
@@ -1533,7 +1955,9 @@ chrome.runtime.onConnect.addListener(function (port) {
   port.onMessage.addListener(function (msg) {
     if (!msg) return;
     if (msg.type === "cancel") {
-      if (controller) {
+      if (tracker) {
+        tracker.cancel(true);
+      } else if (controller) {
         try {
           controller.abort();
         } catch (e) {}
@@ -1541,15 +1965,18 @@ chrome.runtime.onConnect.addListener(function (port) {
       return;
     }
     if (msg.type === "start" && msg.job && !started) {
+      if (signal && signal.aborted) return;
       started = true;
       var job = msg.job;
+      tracker = createJobTracker(job, controller, emit);
       if (job.kind === "hls") {
-        runHlsJob(job, signal, emit);
+        runHlsJob(job, signal, emit, tracker);
       } else if (job.kind === "dash") {
-        runDashJob(job, signal, emit);
+        runDashJob(job, signal, emit, tracker);
       } else if (job.kind === "direct") {
-        runDirectJob(job, signal, emit);
+        runDirectJob(job, signal, emit, tracker);
       } else {
+        tracker.finish("error", "Unknown download kind: " + job.kind);
         emit({ type: "fallback", reason: "Unknown download kind: " + job.kind });
       }
     }

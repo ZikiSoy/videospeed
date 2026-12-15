@@ -1832,6 +1832,15 @@ function startBackgroundDownloadJob(video, job, onFallback) {
       }
       return;
     }
+    if (msg.type === "cancelled") {
+      finished = true;
+      video.vsc.downloadJob = null;
+      try {
+        port.disconnect();
+      } catch (e) {}
+      setDownloadButtonState(video, "idle", "↓", "Download video");
+      return;
+    }
     if (msg.type === "error") {
       finished = true;
       video.vsc.downloadJob = null;
