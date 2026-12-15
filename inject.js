@@ -2277,7 +2277,7 @@ function downloadDirectVideo(video, src) {
         ext: guessExtFromUrl(src) || "mp4",
         threads: threads,
         useOpfs: Boolean(tc.settings.opfsDownload),
-        referer: location.href,
+        referer: location.origin + location.pathname + location.search,
         origin: location.origin
       };
       if (
@@ -2496,6 +2496,104 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
     );
 
     if (tc.settings.backgroundDownload) {
+      var runInPageDash = function () {
+        var grandTotal = videoTrack.totalSize + (audioTrack ? audioTrack.totalSize : 0);
+        var received = 0;
+        function onDeltaInPage(n) {
+          if (aborted) return;
+          received += n;
+          var pct = Math.min(99, Math.round((received / grandTotal) * 100));
+          var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
+          setDownloadButtonState(
+            video,
+            "active",
+            tag,
+            "DASH " + pct + "% (" + threads + " threads)... Click to cancel"
+          );
+        }
+        var audioThreads = audioTrack ? Math.min(2, Math.max(1, Math.floor(threads / 3))) : 0;
+        var videoThreads = Math.max(1, threads - audioThreads);
+        var vPromise = fetchRangeToOpfsOrMemory(
+          videoTrack.url,
+          videoTrack.totalSize,
+          videoThreads,
+          signal,
+          onDeltaInPage,
+          videoTrack.firstBytes,
+          "dash_v"
+        );
+        var aPromise = audioTrack
+          ? fetchRangeToOpfsOrMemory(
+              audioTrack.url,
+              audioTrack.totalSize,
+              audioThreads,
+              signal,
+              onDeltaInPage,
+              audioTrack.firstBytes,
+              "dash_a"
+            )
+          : Promise.resolve(null);
+        Promise.all([vPromise, aPromise, resolveVideoTitle(video)])
+          .then(function (results) {
+            var vRes = results[0];
+            var aRes = results[1];
+            var title = results[2];
+            var opfsApi = capture && capture.opfs ? capture.opfs : null;
+            if (aborted) {
+              if (vRes && vRes.mode === "opfs" && opfsApi) opfsApi.removeFile(vRes.name);
+              if (aRes && aRes.mode === "opfs" && opfsApi) opfsApi.removeFile(aRes.name);
+              return;
+            }
+            video.vsc.downloadJob = null;
+            if (aRes && vRes.mode === "opfs" && aRes.mode === "opfs" && opfsApi) {
+              setDownloadButtonState(video, "active", "Mux", "Merging video & audio on disk...");
+              return opfsApi.muxFmp4FilesToOpfs(vRes.file, aRes.file).then(function (muxed) {
+                if (muxed && muxed.file && muxed.file.size > 0) {
+                  opfsApi.removeFile(vRes.name);
+                  opfsApi.removeFile(aRes.name);
+                  opfsApi.scheduleRemove(muxed.name, 180000);
+                  triggerBlobDownload(muxed.file, title + ".mp4");
+                  flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
+                  return;
+                }
+                opfsApi.scheduleRemove(vRes.name, 180000);
+                opfsApi.scheduleRemove(aRes.name, 180000);
+                triggerBlobDownload(vRes.file, title + ".mp4");
+                setTimeout(function () {
+                  triggerBlobDownload(aRes.file, title + " (audio).m4a");
+                }, 350);
+                flashDownloadResult(video, "✓", "Saved: " + title);
+              });
+            }
+            if (aRes && vRes.mode === "memory" && aRes.mode === "memory") {
+              var muxedBlob = capture.muxFmp4Chunks(vRes.chunks, aRes.chunks);
+              if (muxedBlob && muxedBlob.size > 0) {
+                vRes.chunks.length = 0;
+                aRes.chunks.length = 0;
+                triggerBlobDownload(muxedBlob, title + ".mp4");
+                flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
+                return;
+              }
+            }
+            var ext = guessExtFromMimeAndUrl(videoTrack.contentType, videoTrack.url, videoTrack.firstBytes);
+            if (vRes.mode === "opfs" && opfsApi) {
+              opfsApi.scheduleRemove(vRes.name, 180000);
+              triggerBlobDownload(vRes.file, title + "." + ext);
+            } else {
+              var singleBlob = new Blob(vRes.chunks, { type: videoTrack.contentType || "video/mp4" });
+              vRes.chunks.length = 0;
+              triggerBlobDownload(singleBlob, title + "." + ext);
+            }
+            flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+          })
+          .catch(function (err) {
+            if (aborted) return;
+            log("In-page DASH fallback failed, falling back to MSE: " + err, 4);
+            video.vsc.downloadJob = null;
+            onFallback();
+          });
+      };
+
       resolveVideoTitle(video).then(function (title) {
         if (aborted) return;
         var bgDashJob = {
@@ -2503,7 +2601,7 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
           title: title,
           threads: threads,
           useOpfs: Boolean(tc.settings.opfsDownload),
-          referer: location.href,
+          referer: location.origin + location.pathname + location.search,
           origin: location.origin,
           videoTrack: {
             url: videoTrack.url,
@@ -2524,9 +2622,9 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
               }
             : null
         };
-        if (!startBackgroundDownloadJob(video, bgDashJob, onFallback)) {
+        if (!startBackgroundDownloadJob(video, bgDashJob, runInPageDash)) {
           video.vsc.downloadJob = null;
-          onFallback();
+          runInPageDash();
         }
       });
       return;
@@ -2946,7 +3044,7 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
     });
 }
 
-function tryDownloadHlsMultiThreaded(video, onFallback) {
+function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
   var capture = window.__vscCapture;
   if (!capture || typeof capture.getHlsPlaylists !== "function") {
     onFallback();
@@ -2985,7 +3083,7 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
     "Resolving HLS playlist (" + threads + " threads)... Click to cancel"
   );
 
-  if (tc.settings.backgroundDownload) {
+  if (tc.settings.backgroundDownload && !skipBackground) {
     resolveVideoTitle(video).then(function (title) {
       if (aborted) return;
       var plainPlaylists = playlists.map(function (p) {
@@ -3000,13 +3098,17 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
         title: title,
         threads: threads,
         useOpfs: Boolean(tc.settings.opfsDownload),
-        referer: location.href,
+        referer: location.origin + location.pathname + location.search,
         origin: location.origin,
         playlists: plainPlaylists
       };
-      if (!startBackgroundDownloadJob(video, bgHlsJob, onFallback)) {
+      var fallbackToInPageHls = function () {
+        log("Background HLS failed; retrying with in-page multi-threaded HLS", 4);
+        tryDownloadHlsMultiThreaded(video, onFallback, true);
+      };
+      if (!startBackgroundDownloadJob(video, bgHlsJob, fallbackToInPageHls)) {
         video.vsc.downloadJob = null;
-        onFallback();
+        fallbackToInPageHls();
       }
     });
     return;

@@ -155,16 +155,28 @@ function canonicalUrl(url) {
   }
 }
 
+function cleanReferer(url) {
+  if (!url) return "";
+  try {
+    var u = new URL(url);
+    u.hash = "";
+    return u.href;
+  } catch (e) {
+    return String(url).split("#")[0];
+  }
+}
+
 function registerRequestHeaders(url, referer, origin) {
-  if (!url || (!referer && !origin)) return;
+  var ref = cleanReferer(referer);
+  if (!url || (!ref && !origin)) return;
   var key = canonicalUrl(url);
   var prev = activeRequestHeaders.get(key);
   if (prev) {
     prev.count++;
-    if (referer) prev.referer = referer;
+    if (ref) prev.referer = ref;
     if (origin) prev.origin = origin;
   } else {
-    activeRequestHeaders.set(key, { referer: referer || "", origin: origin || "", count: 1 });
+    activeRequestHeaders.set(key, { referer: ref || "", origin: origin || "", count: 1 });
   }
 }
 
@@ -188,6 +200,11 @@ if (chrome.webRequest && chrome.webRequest.onBeforeSendHeaders) {
         var meta = activeRequestHeaders.get(canonicalUrl(details.url));
         if (!meta) return;
         var headers = details.requestHeaders ? details.requestHeaders.slice() : [];
+        var reqOrigin = "";
+        try {
+          reqOrigin = new URL(details.url).origin;
+        } catch (e) {}
+        var isCrossOrigin = Boolean(meta.origin && reqOrigin && reqOrigin !== meta.origin);
         var hasReferer = false;
         var hasOrigin = false;
         for (var i = 0; i < headers.length; i++) {
@@ -203,7 +220,7 @@ if (chrome.webRequest && chrome.webRequest.onBeforeSendHeaders) {
         if (!hasReferer && meta.referer) {
           headers.push({ name: "Referer", value: meta.referer });
         }
-        if (!hasOrigin && meta.origin) {
+        if (!hasOrigin && isCrossOrigin && meta.origin) {
           headers.push({ name: "Origin", value: meta.origin });
         }
         return { requestHeaders: headers };
@@ -839,7 +856,7 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, ctx, attempt) {
 
   return bgFetch(seg.url, opts, ctx)
     .then(function (resp) {
-      if (!resp.ok) throw new Error("Segment HTTP " + resp.status);
+      if (!resp.ok) throw new Error("Segment HTTP " + resp.status + " (" + seg.url + ")");
       return resp.arrayBuffer();
     })
     .then(function (ab) {
