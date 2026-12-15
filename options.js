@@ -204,6 +204,7 @@ function add_shortcut() {
     div,
     customs_element.children[customs_element.childElementCount - 1]
   );
+  return div;
 }
 
 function createKeyBindings(item) {
@@ -394,8 +395,7 @@ function restore_options() {
           item["force"];
       } else {
         // new ones
-        add_shortcut();
-        const dom = document.querySelector(".customs:last-of-type");
+        const dom = add_shortcut();
         dom.querySelector(".customDo").value = item["action"];
 
         if (customActionsNoValues.includes(item["action"]))
