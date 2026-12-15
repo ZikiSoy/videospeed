@@ -226,6 +226,11 @@
         <input id="downloadThreads" type="number" min="1" max="16" step="1" value="4" />
       </div>
       <div class="row">
+        <label for="opfsDownload">Use OPFS disk staging for large downloads (Experimental)<br />
+        <em>Writes downloaded chunks and MSE captures to temporary disk storage instead of RAM to support multi-GB videos. Disable to use in-memory mode.</em></label>
+        <input id="opfsDownload" type="checkbox" checked />
+      </div>
+      <div class="row">
         <label for="blacklist"
           >Sites on which extension is disabled<br />
           (one per line)<br />

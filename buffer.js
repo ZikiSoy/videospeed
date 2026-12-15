@@ -34,11 +34,19 @@
   var DEFAULTS = {
     enabled: true,
     videoCacheTime: 10,
+    opfsDownload: true,
     blacklist: "",
     debugLogging: false
   };
 
-  var state = { loaded: false, active: false, targetSec: 0, boostTargetSec: 0, debug: false };
+  var state = {
+    loaded: false,
+    active: false,
+    targetSec: 0,
+    boostTargetSec: 0,
+    opfsEnabled: true,
+    debug: false
+  };
   var players = []; // { inst, adapter, orig }
   var MAX_CAPTURE_BYTES = 1536 * 1024 * 1024; // 1.5 GB safety cap per MediaSource
   var msMap = new WeakMap(); // MediaSource -> msState
@@ -339,6 +347,7 @@
     state.active = s.enabled !== false &&
       state.targetSec > 0 &&
       !isBlacklisted(String(s.blacklist || ""));
+    state.opfsEnabled = s.opfsDownload !== false;
     state.debug = Boolean(s.debugLogging);
     state.loaded = true;
     log("settings: active =", state.active, ", target =", state.targetSec, "s");
@@ -738,7 +747,10 @@
                       }
                     }
                   }
-                } else if (sbState.msState.totalBytes < MAX_CAPTURE_BYTES) {
+                } else if (
+                  (sbState.opfs && !sbState.opfs.failed) ||
+                  sbState.msState.totalBytes < MAX_CAPTURE_BYTES
+                ) {
                   // On-demand recording active (user clicked download)
                   var bytes = copyBytes(data);
                   if (bytes && bytes.length > 0) {
@@ -746,14 +758,19 @@
                     if (!sbState.hashes.has(fp)) {
                       sbState.hashes.add(fp);
                       var mp4Info = isMp4 ? inspectMp4Chunk(bytes) : null;
-                      sbState.chunks.push({
-                        bytes: bytes,
+                      var chunkMeta = {
                         seq: sbState.seq++,
                         isInit: mp4Info ? mp4Info.isInit : false,
                         tfdt: mp4Info ? mp4Info.tfdt : null
-                      });
+                      };
                       sbState.totalBytes += bytes.length;
                       sbState.msState.totalBytes += bytes.length;
+                      if (sbState.opfs && !sbState.opfs.failed) {
+                        enqueueOpfsMseWrite(sbState, bytes, chunkMeta);
+                      } else {
+                        chunkMeta.bytes = bytes;
+                        sbState.chunks.push(chunkMeta);
+                      }
                     }
                   }
                 }
@@ -1224,6 +1241,412 @@
     } catch (e) {}
   }
 
+  // --- OPFS disk staging & streaming fMP4 muxer (Experimental) ---------------
+
+  var OPFS_PREFIX = "vsc_tmp_";
+
+  function getOpfsRoot() {
+    if (!state.opfsEnabled) return Promise.resolve(null);
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== "function"
+    ) {
+      return Promise.resolve(null);
+    }
+    return navigator.storage.getDirectory().catch(function () {
+      return null;
+    });
+  }
+
+  function createOpfsTempFile(prefix) {
+    return getOpfsRoot().then(function (root) {
+      if (!root) return null;
+      var name =
+        OPFS_PREFIX +
+        (prefix || "file") +
+        "_" +
+        Date.now() +
+        "_" +
+        Math.random().toString(36).slice(2, 8) +
+        ".bin";
+      return root
+        .getFileHandle(name, { create: true })
+        .then(function (handle) {
+          if (!handle || typeof handle.createWritable !== "function") {
+            removeOpfsFile(name);
+            return null;
+          }
+          return handle.createWritable().then(function (writable) {
+            return { name: name, handle: handle, writable: writable };
+          });
+        })
+        .catch(function (e) {
+          log("OPFS createTempFile failed:", e);
+          removeOpfsFile(name);
+          return null;
+        });
+    });
+  }
+
+  function removeOpfsFile(name) {
+    if (!name) return Promise.resolve();
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== "function"
+    ) {
+      return Promise.resolve();
+    }
+    return navigator.storage
+      .getDirectory()
+      .then(function (root) {
+        return root.removeEntry(name);
+      })
+      .catch(function () {});
+  }
+
+  function scheduleRemoveOpfsFile(name, delayMs) {
+    if (!name) return;
+    setTimeout(function () {
+      removeOpfsFile(name);
+    }, delayMs || 180000);
+  }
+
+  function cleanupStaleOpfsFiles() {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.storage ||
+      typeof navigator.storage.getDirectory !== "function"
+    ) {
+      return;
+    }
+    navigator.storage
+      .getDirectory()
+      .then(function (root) {
+        if (!root || typeof root.entries !== "function") return;
+        var now = Date.now();
+        var iter = root.entries();
+        function next() {
+          return iter.next().then(function (res) {
+            if (res.done) return;
+            var entryName = res.value[0];
+            if (entryName && entryName.indexOf(OPFS_PREFIX) === 0) {
+              var m = entryName.match(/_(\d{13})_/);
+              var ts = m ? Number(m[1]) : 0;
+              if (!ts || now - ts > 10 * 60 * 1000) {
+                root.removeEntry(entryName).catch(function () {});
+              }
+            }
+            return next();
+          });
+        }
+        return next();
+      })
+      .catch(function () {});
+  }
+
+  function enqueueOpfsMseWrite(sbState, bytes, chunkMeta) {
+    var opfs = sbState.opfs;
+    if (!opfs) return;
+    opfs.chain = opfs.chain.then(function () {
+      if (opfs.closed) return;
+      if (opfs.writable && !opfs.failed) {
+        return opfs.writable.write(bytes).catch(function (e) {
+          log("OPFS MSE write failed, switching to memory fallback:", e);
+          opfs.failed = true;
+          chunkMeta.bytes = bytes;
+          sbState.chunks.push(chunkMeta);
+        });
+      }
+      chunkMeta.bytes = bytes;
+      sbState.chunks.push(chunkMeta);
+    });
+  }
+
+  function initOpfsMseWriter(sbState, idx) {
+    var opfs = {
+      name: null,
+      handle: null,
+      writable: null,
+      failed: false,
+      closed: false,
+      chain: Promise.resolve()
+    };
+    sbState.opfs = opfs;
+    opfs.chain = createOpfsTempFile("mse_" + idx)
+      .then(function (res) {
+        if (!res || opfs.closed) {
+          if (res) {
+            try {
+              res.writable.abort().catch(function () {});
+            } catch (e) {}
+            removeOpfsFile(res.name);
+          }
+          opfs.failed = true;
+          return;
+        }
+        opfs.name = res.name;
+        opfs.handle = res.handle;
+        opfs.writable = res.writable;
+      })
+      .catch(function () {
+        opfs.failed = true;
+      });
+  }
+
+  function abortOpfsMseWriter(sbState, keepFile) {
+    var opfs = sbState.opfs;
+    sbState.opfs = null;
+    if (!opfs) return;
+    opfs.closed = true;
+    opfs.chain = opfs.chain
+      .then(function () {
+        var p = opfs.writable ? opfs.writable.abort().catch(function () {}) : Promise.resolve();
+        opfs.writable = null;
+        return p.then(function () {
+          if (!keepFile && opfs.name) {
+            return removeOpfsFile(opfs.name);
+          }
+        });
+      })
+      .catch(function () {});
+  }
+
+  function finalizeOpfsMseWriter(sbState) {
+    var opfs = sbState.opfs;
+    if (!opfs || opfs.failed) return Promise.resolve(null);
+    return opfs.chain.then(function () {
+      if (opfs.failed || !opfs.writable || !opfs.handle) return null;
+      var w = opfs.writable;
+      opfs.writable = null;
+      opfs.closed = true;
+      return w
+        .close()
+        .then(function () {
+          return opfs.handle.getFile();
+        })
+        .then(function (file) {
+          return { file: file, name: opfs.name };
+        })
+        .catch(function (e) {
+          log("OPFS finalize failed:", e);
+          return null;
+        });
+    });
+  }
+
+  // Stream-scan MP4 top-level box headers directly from a File/Blob without loading mdat into RAM.
+  function scanMp4FileBoxes(file) {
+    var totalLen = file.size;
+    var ftyp = null;
+    var moov = null;
+    var fragments = [];
+    var pendingMoof = null;
+
+    function step(pos) {
+      if (pos + 8 > totalLen) {
+        return Promise.resolve({ ftyp: ftyp, moov: moov, fragments: fragments });
+      }
+      var headEnd = Math.min(totalLen, pos + 16);
+      return file
+        .slice(pos, headEnd)
+        .arrayBuffer()
+        .then(function (ab) {
+          var h = new Uint8Array(ab);
+          var size = readUint32(h, 0);
+          var type = readBoxType(h, 4);
+          var header = 8;
+          if (size === 1) {
+            if (h.length < 16) return { ftyp: ftyp, moov: moov, fragments: fragments };
+            size = readUint32(h, 8) * 4294967296 + readUint32(h, 12);
+            header = 16;
+          } else if (size === 0) {
+            size = totalLen - pos;
+          }
+          if (size < header || pos + size > totalLen) {
+            return { ftyp: ftyp, moov: moov, fragments: fragments };
+          }
+          var nextPos = pos + size;
+          if (type === "ftyp" && size <= 1024 * 1024) {
+            return file
+              .slice(pos, nextPos)
+              .arrayBuffer()
+              .then(function (b) {
+                ftyp = new Uint8Array(b);
+                return step(nextPos);
+              });
+          }
+          if (type === "moov" && size <= 64 * 1024 * 1024) {
+            return file
+              .slice(pos, nextPos)
+              .arrayBuffer()
+              .then(function (b) {
+                moov = new Uint8Array(b);
+                return step(nextPos);
+              });
+          }
+          if (type === "moof") {
+            pendingMoof = { offset: pos, size: size };
+            return step(nextPos);
+          }
+          if (type === "mdat" && pendingMoof) {
+            fragments.push({
+              moofOffset: pendingMoof.offset,
+              moofSize: pendingMoof.size,
+              mdatOffset: pos,
+              mdatSize: size
+            });
+            pendingMoof = null;
+            return step(nextPos);
+          }
+          return step(nextPos);
+        });
+    }
+
+    return step(0);
+  }
+
+  function muxFmp4FilesToOpfs(videoFile, audioFile) {
+    return Promise.all([scanMp4FileBoxes(videoFile), scanMp4FileBoxes(audioFile)])
+      .then(function (scanned) {
+        var vStream = scanned[0];
+        var aStream = scanned[1];
+        if (!vStream.moov || !aStream.moov || !vStream.fragments.length || !aStream.fragments.length) {
+          return null;
+        }
+        var ftyp = vStream.ftyp || aStream.ftyp;
+        if (!ftyp) return null;
+
+        var vMoov = parseMoovChildren(vStream.moov);
+        var aMoov = parseMoovChildren(aStream.moov);
+        if (!vMoov.mvhd || !vMoov.traks.length || !aMoov.traks.length) {
+          return null;
+        }
+
+        var mvhd = patchMvhdNextTrackId(vMoov.mvhd, 3);
+        var vTrakInfo = patchTrakIdAndReadTimescale(vMoov.traks[0], 1);
+        var aTrakInfo = patchTrakIdAndReadTimescale(aMoov.traks[0], 2);
+
+        var mvexChildren = [];
+        if (vMoov.mehd) mvexChildren.push(vMoov.mehd);
+        mvexChildren.push(
+          vMoov.trexes.length ? patchTrexTrackId(vMoov.trexes[0], 1) : makeDefaultTrex(1)
+        );
+        mvexChildren.push(
+          aMoov.trexes.length ? patchTrexTrackId(aMoov.trexes[0], 2) : makeDefaultTrex(2)
+        );
+        var mergedMvex = wrapBox("mvex", mvexChildren);
+        var mergedMoov = wrapBox(
+          "moov",
+          [mvhd, vTrakInfo.bytes, aTrakInfo.bytes, mergedMvex].concat(vMoov.others)
+        );
+
+        // Read tfdt from each moof (tiny metadata only) to compute chronological interleave order
+        var allFrags = [];
+        function indexTrack(file, frags, trackId, timescale, trackOrder) {
+          var idx = 0;
+          function next() {
+            if (idx >= frags.length) return Promise.resolve();
+            var f = frags[idx];
+            var curIdx = idx++;
+            return file
+              .slice(f.moofOffset, f.moofOffset + f.moofSize)
+              .arrayBuffer()
+              .then(function (ab) {
+                var moofBytes = new Uint8Array(ab);
+                var tfdt = findTfdtInMoof(moofBytes, 8, moofBytes.length);
+                allFrags.push({
+                  file: file,
+                  trackId: trackId,
+                  moofOffset: f.moofOffset,
+                  moofSize: f.moofSize,
+                  mdatOffset: f.mdatOffset,
+                  mdatSize: f.mdatSize,
+                  tfdt: tfdt,
+                  timeSec: tfdt !== null ? tfdt / timescale : curIdx,
+                  trackOrder: trackOrder,
+                  idx: curIdx
+                });
+                return next();
+              });
+          }
+          return next();
+        }
+
+        return indexTrack(videoFile, vStream.fragments, 1, vTrakInfo.timescale, 0)
+          .then(function () {
+            return indexTrack(audioFile, aStream.fragments, 2, aTrakInfo.timescale, 1);
+          })
+          .then(function () {
+            var hasAllTfdt = allFrags.every(function (f) {
+              return f.tfdt !== null;
+            });
+            if (hasAllTfdt) {
+              allFrags.sort(function (a, b) {
+                if (a.timeSec !== b.timeSec) return a.timeSec - b.timeSec;
+                if (a.trackOrder !== b.trackOrder) return a.trackOrder - b.trackOrder;
+                return a.idx - b.idx;
+              });
+            }
+            return createOpfsTempFile("muxed");
+          })
+          .then(function (out) {
+            if (!out) return null;
+            var chain = out.writable.write(ftyp).then(function () {
+              return out.writable.write(mergedMoov);
+            });
+
+            var i = 0;
+            function writeNextFrag() {
+              if (i >= allFrags.length) return Promise.resolve();
+              var frag = allFrags[i];
+              var seqNum = ++i;
+              return frag.file
+                .slice(frag.moofOffset, frag.moofOffset + frag.moofSize)
+                .arrayBuffer()
+                .then(function (ab) {
+                  var patched = patchMoofAndGetTfdt(new Uint8Array(ab), frag.trackId).moof;
+                  patchMoofSeqNum(patched, seqNum);
+                  return out.writable.write(patched);
+                })
+                .then(function () {
+                  // Stream mdat directly from disk Blob slice into OPFS output (no RAM copy!)
+                  return out.writable.write(
+                    frag.file.slice(frag.mdatOffset, frag.mdatOffset + frag.mdatSize)
+                  );
+                })
+                .then(writeNextFrag);
+            }
+
+            return chain
+              .then(writeNextFrag)
+              .then(function () {
+                return out.writable.close();
+              })
+              .then(function () {
+                return out.handle.getFile();
+              })
+              .then(function (file) {
+                log("stream-muxed fMP4 to OPFS:", file.size, "bytes");
+                return { file: file, name: out.name };
+              })
+              .catch(function (e) {
+                log("OPFS stream-mux write error:", e);
+                try {
+                  out.writable.abort().catch(function () {});
+                } catch (e2) {}
+                removeOpfsFile(out.name);
+                return null;
+              });
+          });
+      })
+      .catch(function (e) {
+        log("OPFS stream-mux failed:", e);
+        return null;
+      });
+  }
+
   window.__vscCapture = {
     getCaptureInfo: function (video) {
       var msState = findMsStateForVideo(video);
@@ -1244,7 +1667,7 @@
         readyState = String(msState.mediaSource.readyState || "");
       } catch (e) {}
       var activeBuffers = msState.buffers.filter(function (b) {
-        return b.chunks.length > 0;
+        return b.totalBytes > 0;
       });
       var mediaBuffers = msState.buffers.filter(function (b) {
         return b.kind === "video" || b.kind === "audio";
@@ -1275,24 +1698,33 @@
       msState.totalBytes = 0;
       for (var i = 0; i < msState.buffers.length; i++) {
         var b = msState.buffers[i];
+        abortOpfsMseWriter(b, false);
         b.chunks = [];
         b.hashes.clear();
         b.totalBytes = 0;
         b.capturedRanges = [];
         b.seq = 0;
         b.skipNextUpdateEnd = false;
+        if (state.opfsEnabled) {
+          initOpfsMseWriter(b, i);
+        }
         // Seed with tiny init segment(s) captured earlier so ftyp/moov is always present
         for (var j = 0; j < b.initChunks.length; j++) {
           var initBytes = b.initChunks[j];
           b.hashes.add(fingerprintBytes(initBytes));
-          b.chunks.push({
-            bytes: initBytes,
+          var initMeta = {
             seq: b.seq++,
             isInit: true,
             tfdt: null
-          });
+          };
           b.totalBytes += initBytes.length;
           msState.totalBytes += initBytes.length;
+          if (b.opfs && !b.opfs.failed) {
+            enqueueOpfsMseWrite(b, initBytes, initMeta);
+          } else {
+            initMeta.bytes = initBytes;
+            b.chunks.push(initMeta);
+          }
         }
       }
       msState.recording = true;
@@ -1307,7 +1739,7 @@
           } catch (e) {}
         }
       }
-      log("started on-demand MSE recording");
+      log("started on-demand MSE recording (opfs=" + state.opfsEnabled + ")");
       return true;
     },
     stopRecording: function (video) {
@@ -1317,13 +1749,14 @@
       msState.totalBytes = 0;
       for (var i = 0; i < msState.buffers.length; i++) {
         var b = msState.buffers[i];
+        abortOpfsMseWriter(b, false);
         b.chunks = [];
         b.hashes.clear();
         b.totalBytes = 0;
         b.capturedRanges = [];
         b.skipNextUpdateEnd = false;
       }
-      log("stopped on-demand MSE recording and freed chunks");
+      log("stopped on-demand MSE recording and freed buffers");
     },
     buildBlobs: function (video) {
       var msState = findMsStateForVideo(video);
@@ -1374,6 +1807,105 @@
       if (!tracks.length) return null;
       return { tracks: tracks, readyState: readyState };
     },
+    buildBlobsAsync: function (video) {
+      var msState = findMsStateForVideo(video);
+      if (!msState) return Promise.resolve(null);
+      var readyState = "";
+      try {
+        readyState = String(msState.mediaSource.readyState || "");
+      } catch (e) {}
+
+      var hasOpfs = msState.buffers.some(function (b) {
+        return b.opfs && !b.opfs.failed;
+      });
+      if (!hasOpfs) {
+        return Promise.resolve(window.__vscCapture.buildBlobs(video));
+      }
+
+      msState.recording = false;
+      var activeBuffers = msState.buffers.filter(function (b) {
+        return b.totalBytes > 0;
+      });
+      if (!activeBuffers.length) return Promise.resolve(null);
+
+      return Promise.all(
+        activeBuffers.map(function (b) {
+          return finalizeOpfsMseWriter(b).then(function (opfsRes) {
+            return { sbState: b, opfsRes: opfsRes };
+          });
+        })
+      ).then(function (results) {
+        var valid = results.filter(function (r) {
+          return r.opfsRes && r.opfsRes.file && r.opfsRes.file.size > 0;
+        });
+        if (!valid.length) {
+          return window.__vscCapture.buildBlobs(video);
+        }
+
+        // Stream-mux dual MP4 OPFS tracks into one single OPFS .mp4
+        var vMp4 = valid.filter(function (r) {
+          return (
+            r.sbState.kind === "video" &&
+            r.sbState.mimeType.toLowerCase().indexOf("mp4") !== -1
+          );
+        });
+        var aMp4 = valid.filter(function (r) {
+          return (
+            r.sbState.kind === "audio" &&
+            r.sbState.mimeType.toLowerCase().indexOf("mp4") !== -1
+          );
+        });
+        if (vMp4.length === 1 && aMp4.length === 1 && valid.length === 2) {
+          return muxFmp4FilesToOpfs(vMp4[0].opfsRes.file, aMp4[0].opfsRes.file).then(function (muxed) {
+            if (muxed && muxed.file && muxed.file.size > 0) {
+              // Immediately delete intermediate video/audio OPFS files
+              removeOpfsFile(vMp4[0].opfsRes.name);
+              removeOpfsFile(aMp4[0].opfsRes.name);
+              scheduleRemoveOpfsFile(muxed.name, 180000);
+              return {
+                tracks: [
+                  {
+                    kind: "video",
+                    mimeType: "video/mp4",
+                    ext: "mp4",
+                    blob: muxed.file,
+                    totalBytes: muxed.file.size,
+                    opfsName: muxed.name
+                  }
+                ],
+                readyState: readyState
+              };
+            }
+            // Fallback to separate OPFS files
+            var sepTracks = valid.map(function (r) {
+              scheduleRemoveOpfsFile(r.opfsRes.name, 180000);
+              return {
+                kind: r.sbState.kind,
+                mimeType: r.sbState.mimeType,
+                ext: mimeToExt(r.sbState.mimeType, null),
+                blob: r.opfsRes.file,
+                totalBytes: r.opfsRes.file.size,
+                opfsName: r.opfsRes.name
+              };
+            });
+            return { tracks: sepTracks, readyState: readyState };
+          });
+        }
+
+        var tracks = valid.map(function (r) {
+          scheduleRemoveOpfsFile(r.opfsRes.name, 180000);
+          return {
+            kind: r.sbState.kind,
+            mimeType: r.sbState.mimeType,
+            ext: mimeToExt(r.sbState.mimeType, null),
+            blob: r.opfsRes.file,
+            totalBytes: r.opfsRes.file.size,
+            opfsName: r.opfsRes.name
+          };
+        });
+        return { tracks: tracks, readyState: readyState };
+      });
+    },
     boostBuffer: function (targetSec) {
       var sec = isFinite(targetSec) && targetSec > 0 ? Math.ceil(targetSec) : 3600;
       state.boostTargetSec = Math.max(sec, 600);
@@ -1385,11 +1917,49 @@
       players.forEach(applyOne);
     },
     getDashRangeUrls: function () {
-      var list = Array.from(rangeMediaUrls.values());
+      var combined = new Map();
+      rangeMediaUrls.forEach(function (val, key) {
+        combined.set(key, val);
+      });
+      // Supplement with PerformanceResourceTiming so players like Bilibili core.js
+      // are always detected even if XHR/fetch hooks missed a request.
+      try {
+        var perf = waive(pageWin.performance) || window.performance;
+        if (perf && typeof perf.getEntriesByType === "function") {
+          var entries = perf.getEntriesByType("resource") || [];
+          var now = Date.now();
+          for (var i = entries.length - 1; i >= 0; i--) {
+            var name = String(entries[i].name || "");
+            if (
+              name.indexOf("http") === 0 &&
+              /\.(m4s|mp4|m4a|m4v)(\?|$)/i.test(name) &&
+              !combined.has(name)
+            ) {
+              combined.set(name, {
+                url: name,
+                totalSize: 0,
+                contentType: "",
+                lastSeenAt: now - (entries.length - 1 - i)
+              });
+              if (combined.size >= 30) break;
+            }
+          }
+        }
+      } catch (e) {}
+      var list = Array.from(combined.values());
       list.sort(function (a, b) {
         return b.lastSeenAt - a.lastSeenAt;
       });
       return list;
+    },
+    opfs: {
+      isEnabled: function () {
+        return Boolean(state.opfsEnabled);
+      },
+      createTempFile: createOpfsTempFile,
+      removeFile: removeOpfsFile,
+      scheduleRemove: scheduleRemoveOpfsFile,
+      muxFmp4FilesToOpfs: muxFmp4FilesToOpfs
     },
     detectMp4TrackKind: detectMp4TrackKind,
     muxFmp4Chunks: muxFmp4Tracks,
@@ -1605,10 +2175,17 @@
   patchRangeObservers();
   patchAll();
   loadSettings();
+  setTimeout(cleanupStaleOpfsFiles, 5000);
 
   chrome.storage.onChanged.addListener(function (changes, area) {
     if (area !== "sync") return;
-    if (changes.videoCacheTime || changes.enabled || changes.blacklist || changes.debugLogging) {
+    if (
+      changes.videoCacheTime ||
+      changes.enabled ||
+      changes.blacklist ||
+      changes.debugLogging ||
+      changes.opfsDownload
+    ) {
       loadSettings();
     }
   });

@@ -38,6 +38,7 @@ var tc = {
     debugLogging: false,
     controllerOpacity: 0.3, 
     downloadThreads: 4,
+    opfsDownload: true,
     keyBindings: [],
     blacklist: `\
       www.instagram.com
@@ -190,6 +191,7 @@ chrome.storage.sync.get(tc.settings, function (storage) {
       enabled: tc.settings.enabled,
       controllerOpacity: tc.settings.controllerOpacity,
       downloadThreads: tc.settings.downloadThreads,
+      opfsDownload: tc.settings.opfsDownload,
       blacklist: tc.settings.blacklist.replace(regStrip, "")
     });
   }
@@ -205,6 +207,8 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   tc.settings.controllerOpacity = Number(storage.controllerOpacity);
   tc.settings.downloadThreads =
     storage.downloadThreads !== undefined ? Number(storage.downloadThreads) : 4;
+  tc.settings.opfsDownload =
+    storage.opfsDownload !== undefined ? Boolean(storage.opfsDownload) : true;
   tc.settings.blacklist = String(storage.blacklist);
 
   if (chrome.storage && chrome.storage.onChanged) {
@@ -212,6 +216,9 @@ chrome.storage.sync.get(tc.settings, function (storage) {
       if (area !== "sync") return;
       if (changes.downloadThreads) {
         tc.settings.downloadThreads = Number(changes.downloadThreads.newValue) || 4;
+      }
+      if (changes.opfsDownload) {
+        tc.settings.opfsDownload = Boolean(changes.opfsDownload.newValue);
       }
     });
   }
@@ -1612,45 +1619,61 @@ function saveMseCapturedTracks(video) {
     flashDownloadResult(video, "!", "MSE capture unavailable");
     return;
   }
-  var result = window.__vscCapture.buildBlobs(video);
-  // Immediately release raw captured chunks from RAM once Blobs are built
-  if (typeof window.__vscCapture.stopRecording === "function") {
-    try {
-      window.__vscCapture.stopRecording(video);
-    } catch (e) {}
-  }
-  if (!result || !result.tracks || !result.tracks.length) {
-    flashDownloadResult(video, "!", "No buffered media captured yet");
-    return;
-  }
+  var buildPromise =
+    typeof window.__vscCapture.buildBlobsAsync === "function"
+      ? window.__vscCapture.buildBlobsAsync(video)
+      : Promise.resolve(window.__vscCapture.buildBlobs(video));
 
-  resolveVideoTitle(video).then(function (title) {
-    var tracks = result.tracks;
-    if (tracks.length === 1) {
-      triggerBlobDownload(tracks[0].blob, title + "." + tracks[0].ext);
-    } else {
-      // Multiple tracks (e.g. separate video + audio SourceBuffers)
-      var videoCount = 0;
-      var audioCount = 0;
-      tracks.forEach(function (track, idx) {
-        var suffix = "";
-        if (track.kind === "audio") {
-          audioCount++;
-          suffix = audioCount > 1 ? " (audio " + audioCount + ")" : " (audio)";
-        } else if (track.kind === "video") {
-          videoCount++;
-          suffix = videoCount > 1 ? " (video " + videoCount + ")" : "";
-        } else {
-          suffix = " (track " + (idx + 1) + ")";
-        }
-        var fname = title + suffix + "." + track.ext;
-        setTimeout(function () {
-          triggerBlobDownload(track.blob, fname);
-        }, idx * 350);
-      });
-    }
-    flashDownloadResult(video, "✓", "Saved: " + title);
-  });
+  setDownloadButtonState(video, "active", "...", "Finalizing video file...");
+
+  Promise.all([buildPromise, resolveVideoTitle(video)])
+    .then(function (pair) {
+      var result = pair[0];
+      var title = pair[1];
+      if (typeof window.__vscCapture.stopRecording === "function") {
+        try {
+          window.__vscCapture.stopRecording(video);
+        } catch (e) {}
+      }
+      if (!result || !result.tracks || !result.tracks.length) {
+        flashDownloadResult(video, "!", "No buffered media captured yet");
+        return;
+      }
+
+      var tracks = result.tracks;
+      if (tracks.length === 1) {
+        triggerBlobDownload(tracks[0].blob, title + "." + tracks[0].ext);
+      } else {
+        var videoCount = 0;
+        var audioCount = 0;
+        tracks.forEach(function (track, idx) {
+          var suffix = "";
+          if (track.kind === "audio") {
+            audioCount++;
+            suffix = audioCount > 1 ? " (audio " + audioCount + ")" : " (audio)";
+          } else if (track.kind === "video") {
+            videoCount++;
+            suffix = videoCount > 1 ? " (video " + videoCount + ")" : "";
+          } else {
+            suffix = " (track " + (idx + 1) + ")";
+          }
+          var fname = title + suffix + "." + track.ext;
+          setTimeout(function () {
+            triggerBlobDownload(track.blob, fname);
+          }, idx * 350);
+        });
+      }
+      flashDownloadResult(video, "✓", "Saved: " + title);
+    })
+    .catch(function (err) {
+      log("Failed to finalize MSE tracks: " + err, 3);
+      if (typeof window.__vscCapture.stopRecording === "function") {
+        try {
+          window.__vscCapture.stopRecording(video);
+        } catch (e) {}
+      }
+      flashDownloadResult(video, "!", "Failed to save video");
+    });
 }
 
 function getDownloadThreads() {
@@ -1828,6 +1851,113 @@ function fetchRangeChunks(url, totalSize, threads, signal, onDeltaBytes, firstCh
   });
 }
 
+function fetchRangeToOpfsOrMemory(
+  url,
+  totalSize,
+  threads,
+  signal,
+  onDeltaBytes,
+  firstChunkBytes,
+  prefix
+) {
+  var opfsApi =
+    tc.settings.opfsDownload && window.__vscCapture && window.__vscCapture.opfs
+      ? window.__vscCapture.opfs
+      : null;
+
+  if (!opfsApi) {
+    return fetchRangeChunks(url, totalSize, threads, signal, onDeltaBytes, firstChunkBytes).then(
+      function (chunks) {
+        return { mode: "memory", chunks: chunks };
+      }
+    );
+  }
+
+  return opfsApi.createTempFile(prefix || "dl").then(function (temp) {
+    if (!temp) {
+      // OPFS unavailable (e.g. http:// or Private Browsing) -> fallback to RAM mode
+      return fetchRangeChunks(url, totalSize, threads, signal, onDeltaBytes, firstChunkBytes).then(
+        function (chunks) {
+          return { mode: "memory", chunks: chunks };
+        }
+      );
+    }
+
+    var chunkSize = Math.max(
+      1024 * 1024,
+      Math.min(4 * 1024 * 1024, Math.ceil(totalSize / (threads * 4)))
+    );
+    var tasks = [];
+    var offset = 0;
+    var writeChain = Promise.resolve();
+
+    if (firstChunkBytes && firstChunkBytes.byteLength > 0) {
+      var firstCopy = firstChunkBytes;
+      writeChain = writeChain.then(function () {
+        return temp.writable.write({ type: "write", position: 0, data: firstCopy });
+      });
+      offset = firstChunkBytes.byteLength;
+      if (onDeltaBytes) onDeltaBytes(firstChunkBytes.byteLength);
+    }
+
+    while (offset < totalSize) {
+      var end = Math.min(totalSize - 1, offset + chunkSize - 1);
+      tasks.push({ start: offset, end: end });
+      offset = end + 1;
+    }
+
+    var nextIdx = 0;
+    var workerCount = Math.min(Math.max(1, threads), Math.max(1, tasks.length));
+
+    function runWorker() {
+      if (signal && signal.aborted) {
+        return Promise.reject(new Error("Aborted"));
+      }
+      if (nextIdx >= tasks.length) return Promise.resolve();
+      var task = tasks[nextIdx++];
+      return fetchSingleRangeChunk(url, task.start, task.end, signal, onDeltaBytes, 0).then(
+        function (bytes) {
+          if (signal && signal.aborted) {
+            throw new Error("Aborted");
+          }
+          // Serialize disk offset writes while keeping network fetches concurrent
+          writeChain = writeChain.then(function () {
+            if (signal && signal.aborted) return;
+            return temp.writable.write({ type: "write", position: task.start, data: bytes });
+          });
+          return writeChain.then(runWorker);
+        }
+      );
+    }
+
+    var workers = [];
+    for (var i = 0; i < workerCount; i++) {
+      workers.push(runWorker());
+    }
+
+    return Promise.all(workers)
+      .then(function () {
+        return writeChain;
+      })
+      .then(function () {
+        return temp.writable.close();
+      })
+      .then(function () {
+        return temp.handle.getFile();
+      })
+      .then(function (file) {
+        return { mode: "opfs", file: file, name: temp.name };
+      })
+      .catch(function (err) {
+        try {
+          temp.writable.abort().catch(function () {});
+        } catch (e) {}
+        opfsApi.removeFile(temp.name);
+        throw err;
+      });
+  });
+}
+
 function downloadDirectVideo(video, src) {
   if (video.vsc.downloadJob) return;
 
@@ -1938,7 +2068,7 @@ function downloadDirectVideo(video, src) {
               if (probe && probe.supported && probe.totalSize >= 2 * 1024 * 1024) {
                 var received = 0;
                 var total = probe.totalSize;
-                return fetchRangeChunks(
+                return fetchRangeToOpfsOrMemory(
                   src,
                   total,
                   threads,
@@ -1954,16 +2084,32 @@ function downloadDirectVideo(video, src) {
                       "Downloading " + pct + "% (" + threads + " threads)... Click to cancel"
                     );
                   },
-                  probe.firstBytes
-                ).then(function (chunks) {
-                  if (aborted) return null;
-                  var cleanType =
-                    probe.contentType.split(";")[0].trim() || "application/octet-stream";
+                  probe.firstBytes,
+                  "direct"
+                ).then(function (dl) {
+                  if (aborted) {
+                    if (dl && dl.mode === "opfs" && window.__vscCapture && window.__vscCapture.opfs) {
+                      window.__vscCapture.opfs.removeFile(dl.name);
+                    }
+                    return null;
+                  }
                   var firstBytes = probe.firstBytes
                     ? probe.firstBytes.slice(0, Math.min(probe.firstBytes.length, 256))
                     : null;
-                  var blob = new Blob(chunks, { type: cleanType });
-                  chunks.length = 0;
+                  if (dl.mode === "opfs") {
+                    if (window.__vscCapture && window.__vscCapture.opfs) {
+                      window.__vscCapture.opfs.scheduleRemove(dl.name, 180000);
+                    }
+                    return {
+                      blob: dl.file,
+                      contentType: probe.contentType,
+                      firstBytes: firstBytes
+                    };
+                  }
+                  var cleanType =
+                    probe.contentType.split(";")[0].trim() || "application/octet-stream";
+                  var blob = new Blob(dl.chunks, { type: cleanType });
+                  dl.chunks.length = 0;
                   return {
                     blob: blob,
                     contentType: probe.contentType,
@@ -2110,34 +2256,69 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
     var audioThreads = audioTrack ? Math.min(2, Math.max(1, Math.floor(threads / 3))) : 0;
     var videoThreads = Math.max(1, threads - audioThreads);
 
-    var vPromise = fetchRangeChunks(
+    var vPromise = fetchRangeToOpfsOrMemory(
       videoTrack.url,
       videoTrack.totalSize,
       videoThreads,
       signal,
       onDelta,
-      videoTrack.firstBytes
+      videoTrack.firstBytes,
+      "dash_v"
     );
     var aPromise = audioTrack
-      ? fetchRangeChunks(
+      ? fetchRangeToOpfsOrMemory(
           audioTrack.url,
           audioTrack.totalSize,
           audioThreads,
           signal,
           onDelta,
-          audioTrack.firstBytes
+          audioTrack.firstBytes,
+          "dash_a"
         )
       : Promise.resolve(null);
 
     Promise.all([vPromise, aPromise, resolveVideoTitle(video)])
       .then(function (res) {
-        if (aborted) return;
-        var vChunks = res[0];
-        var aChunks = res[1];
+        var vRes = res[0];
+        var aRes = res[1];
         var title = res[2];
+        var opfsApi = capture && capture.opfs ? capture.opfs : null;
+
+        if (aborted) {
+          if (opfsApi) {
+            if (vRes && vRes.mode === "opfs") opfsApi.removeFile(vRes.name);
+            if (aRes && aRes.mode === "opfs") opfsApi.removeFile(aRes.name);
+          }
+          return;
+        }
         video.vsc.downloadJob = null;
 
-        if (aChunks) {
+        // OPFS disk-to-disk streaming muxing (supports multi-GB movies with ~20 MB RAM!)
+        if (aRes && vRes.mode === "opfs" && aRes.mode === "opfs" && opfsApi) {
+          setDownloadButtonState(video, "active", "Mux", "Merging video & audio on disk...");
+          return opfsApi.muxFmp4FilesToOpfs(vRes.file, aRes.file).then(function (muxed) {
+            if (muxed && muxed.file && muxed.file.size > 0) {
+              opfsApi.removeFile(vRes.name);
+              opfsApi.removeFile(aRes.name);
+              opfsApi.scheduleRemove(muxed.name, 180000);
+              triggerBlobDownload(muxed.file, title + ".mp4");
+              flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
+              return;
+            }
+            // Fallback to separate OPFS files if muxing failed
+            opfsApi.scheduleRemove(vRes.name, 180000);
+            opfsApi.scheduleRemove(aRes.name, 180000);
+            triggerBlobDownload(vRes.file, title + ".mp4");
+            setTimeout(function () {
+              triggerBlobDownload(aRes.file, title + " (audio).m4a");
+            }, 350);
+            flashDownloadResult(video, "✓", "Saved: " + title);
+          });
+        }
+
+        if (aRes) {
+          var vChunks = vRes.chunks;
+          var aChunks = aRes.chunks;
           var muxed = capture.muxFmp4Chunks(vChunks, aChunks);
           if (muxed && muxed.size > 0) {
             vChunks.length = 0;
@@ -2146,7 +2327,6 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
             flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
             return;
           }
-          // Fallback to separate tracks if muxing failed
           var vBlob = new Blob(vChunks, { type: "video/mp4" });
           var aBlob = new Blob(aChunks, { type: "audio/mp4" });
           vChunks.length = 0;
@@ -2162,9 +2342,14 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
             videoTrack.url,
             videoTrack.firstBytes
           );
-          var singleBlob = new Blob(vChunks, { type: videoTrack.contentType || "video/mp4" });
-          vChunks.length = 0;
-          triggerBlobDownload(singleBlob, title + "." + ext);
+          if (vRes.mode === "opfs" && opfsApi) {
+            opfsApi.scheduleRemove(vRes.name, 180000);
+            triggerBlobDownload(vRes.file, title + "." + ext);
+          } else {
+            var singleBlob = new Blob(vRes.chunks, { type: videoTrack.contentType || "video/mp4" });
+            vRes.chunks.length = 0;
+            triggerBlobDownload(singleBlob, title + "." + ext);
+          }
           flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
         }
       })
