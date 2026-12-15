@@ -2517,6 +2517,7 @@ function parseM3u8Playlist(text, baseUrl) {
   var lines = String(text || "").split(/\r?\n/);
   var isMaster = false;
   var variants = [];
+  var audioRenditions = [];
   var segments = [];
   var mediaSeq = 0;
   var currentKey = null;
@@ -2531,15 +2532,34 @@ function parseM3u8Playlist(text, baseUrl) {
     var line = lines[i].trim();
     if (!line) continue;
 
+    if (line.indexOf("#EXT-X-MEDIA:") === 0) {
+      var mediaAttrs = parseHlsAttrs(line.slice("#EXT-X-MEDIA:".length));
+      if (String(mediaAttrs.TYPE || "").toUpperCase() === "AUDIO" && mediaAttrs.URI) {
+        try {
+          audioRenditions.push({
+            url: new URL(mediaAttrs.URI, baseUrl).href,
+            groupId: mediaAttrs["GROUP-ID"] || "",
+            isDefault: String(mediaAttrs.DEFAULT || "").toUpperCase() === "YES"
+          });
+        } catch (e) {}
+      }
+      continue;
+    }
+
     if (line.indexOf("#EXT-X-STREAM-INF:") === 0) {
       isMaster = true;
       var vAttrs = parseHlsAttrs(line.slice("#EXT-X-STREAM-INF:".length));
       var bw = Number(vAttrs.BANDWIDTH) || 0;
+      var audioGroup = vAttrs.AUDIO || "";
       for (var j = i + 1; j < lines.length; j++) {
         var nextLine = lines[j].trim();
         if (!nextLine || nextLine.charAt(0) === "#") continue;
         try {
-          variants.push({ url: new URL(nextLine, baseUrl).href, bandwidth: bw });
+          variants.push({
+            url: new URL(nextLine, baseUrl).href,
+            bandwidth: bw,
+            audioGroup: audioGroup
+          });
         } catch (e) {}
         i = j;
         break;
@@ -2623,7 +2643,19 @@ function parseM3u8Playlist(text, baseUrl) {
     variants.sort(function (a, b) {
       return b.bandwidth - a.bandwidth;
     });
-    return { isMaster: true, variants: variants };
+    var best = variants[0];
+    var audioUrl = null;
+    if (audioRenditions.length) {
+      var matching = audioRenditions.filter(function (a) {
+        return !best.audioGroup || a.groupId === best.audioGroup;
+      });
+      var pool = matching.length ? matching : audioRenditions;
+      var def = pool.find(function (a) {
+        return a.isDefault;
+      });
+      audioUrl = (def || pool[0]).url;
+    }
+    return { isMaster: true, variants: variants, audioUrl: audioUrl };
   }
 
   var ext = "ts";
@@ -2773,28 +2805,156 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
     });
   }
 
-  function resolveMediaPlaylist(item) {
-    return loadPlaylistText(item).then(function (loaded) {
+  function resolveMediaPlaylists() {
+    // Prefer master playlist if available so we detect separate audio renditions (#EXT-X-MEDIA:TYPE=AUDIO)
+    var masterItem = playlists.find(function (p) {
+      return !p.isMedia || (p.text && p.text.indexOf("#EXT-X-STREAM-INF") !== -1);
+    });
+    var chosen = masterItem || playlists[0];
+
+    return loadPlaylistText(chosen).then(function (loaded) {
       var parsed = parseM3u8Playlist(loaded.text, loaded.url);
       if (parsed.isMaster && parsed.variants && parsed.variants.length) {
-        return loadPlaylistText({ url: parsed.variants[0].url, text: null }).then(function (sub) {
+        var vUrl = parsed.variants[0].url;
+        var aUrl = parsed.audioUrl || null;
+        var cachedV = playlists.find(function (p) {
+          return p.url === vUrl && p.text;
+        });
+        var cachedA = aUrl
+          ? playlists.find(function (p) {
+              return p.url === aUrl && p.text;
+            })
+          : null;
+        var pV = loadPlaylistText(cachedV || { url: vUrl, text: null }).then(function (sub) {
           return parseM3u8Playlist(sub.text, sub.url);
         });
+        var pA = aUrl
+          ? loadPlaylistText(cachedA || { url: aUrl, text: null }).then(function (sub) {
+              return parseM3u8Playlist(sub.text, sub.url);
+            })
+          : Promise.resolve(null);
+        return Promise.all([pV, pA]).then(function (pair) {
+          return { video: pair[0], audio: pair[1] };
+        });
       }
-      return parsed;
+      return { video: parsed, audio: null };
     });
   }
 
-  resolveMediaPlaylist(playlists[0])
-    .then(function (media) {
+  function downloadHlsTrackToOpfsOrMemory(media, trackThreads, opfsApi, prefix, onSegDone) {
+    var segments = media.segments;
+    var totalSegs = segments.length;
+    var ext = media.ext || "ts";
+    var keyCache = new Map();
+    var tempPromise = opfsApi ? opfsApi.createTempFile(prefix) : Promise.resolve(null);
+
+    return tempPromise.then(function (temp) {
+      if (aborted) {
+        if (temp) {
+          try {
+            temp.writable.abort().catch(function () {});
+          } catch (e) {}
+          opfsApi.removeFile(temp.name);
+        }
+        throw new Error("Aborted");
+      }
+
+      var useOpfs = Boolean(temp);
+      var nextIdx = 0;
+      var nextWriteIdx = 0;
+      var pending = new Map();
+      var memResults = useOpfs ? null : new Array(totalSegs);
+      var writeChain = Promise.resolve();
+
+      function flushOrderedToOpfs() {
+        while (pending.has(nextWriteIdx)) {
+          var segBytes = pending.get(nextWriteIdx);
+          pending.delete(nextWriteIdx);
+          nextWriteIdx++;
+          (function (chunk) {
+            writeChain = writeChain.then(function () {
+              if (aborted) return;
+              return opfsApi.write(temp.writable, chunk);
+            });
+          })(segBytes);
+        }
+      }
+
+      function runWorker() {
+        if (aborted) return Promise.reject(new Error("Aborted"));
+        if (nextIdx >= totalSegs) return Promise.resolve();
+        var idx = nextIdx++;
+        return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0).then(function (bytes) {
+          if (aborted) throw new Error("Aborted");
+          if (idx === 0 && ext === "ts" && isFmp4Bytes(bytes)) {
+            ext = "mp4";
+          }
+          if (ext === "ts") {
+            bytes = stripTsLeadingGarbage(bytes);
+          }
+          if (onSegDone) onSegDone();
+
+          if (useOpfs) {
+            pending.set(idx, bytes);
+            flushOrderedToOpfs();
+            if (pending.size > trackThreads * 2) {
+              return writeChain.then(runWorker);
+            }
+          } else {
+            memResults[idx] = bytes;
+          }
+          return runWorker();
+        });
+      }
+
+      var workerCount = Math.min(Math.max(1, trackThreads), totalSegs);
+      var workers = [];
+      for (var w = 0; w < workerCount; w++) {
+        workers.push(runWorker());
+      }
+
+      return Promise.all(workers)
+        .then(function () {
+          if (aborted) throw new Error("Aborted");
+          if (useOpfs) {
+            flushOrderedToOpfs();
+            return writeChain
+              .then(function () {
+                return temp.writable.close();
+              })
+              .then(function () {
+                return temp.handle.getFile();
+              })
+              .then(function (file) {
+                return { mode: "opfs", file: file, name: temp.name, ext: ext };
+              });
+          }
+          return { mode: "memory", chunks: memResults, ext: ext };
+        })
+        .catch(function (err) {
+          if (temp) {
+            try {
+              temp.writable.abort().catch(function () {});
+            } catch (e) {}
+            opfsApi.removeFile(temp.name);
+          }
+          throw err;
+        });
+    });
+  }
+
+  resolveMediaPlaylists()
+    .then(function (resolved) {
       if (aborted) return;
+      var vMedia = resolved && resolved.video;
+      var aMedia = resolved && resolved.audio;
       if (
-        !media ||
-        media.isMaster ||
-        media.unsupportedEncryption ||
-        !media.segments ||
-        !media.segments.length ||
-        (!media.hasEndList && !media.isVod)
+        !vMedia ||
+        vMedia.isMaster ||
+        vMedia.unsupportedEncryption ||
+        !vMedia.segments ||
+        !vMedia.segments.length ||
+        (!vMedia.hasEndList && !vMedia.isVod)
       ) {
         log("HLS playlist unsuitable for direct multi-thread download, falling back to MSE", 4);
         video.vsc.downloadJob = null;
@@ -2802,18 +2962,36 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
         return;
       }
 
-      var segments = media.segments;
-      var totalSegs = segments.length;
-      var ext = media.ext || "ts";
-      var keyCache = new Map();
-      var opfsApi =
-        tc.settings.opfsDownload && capture.opfs ? capture.opfs : null;
+      var hasAudio = Boolean(
+        aMedia &&
+          !aMedia.isMaster &&
+          !aMedia.unsupportedEncryption &&
+          aMedia.segments &&
+          aMedia.segments.length
+      );
+      var grandTotalSegs = vMedia.segments.length + (hasAudio ? aMedia.segments.length : 0);
+      var doneCount = 0;
+      var opfsApi = tc.settings.opfsDownload && capture.opfs ? capture.opfs : null;
+
+      function onSegDone() {
+        doneCount++;
+        var pct = Math.min(99, Math.round((doneCount / grandTotalSegs) * 100));
+        var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
+        setDownloadButtonState(
+          video,
+          "active",
+          tag,
+          "HLS " + pct + "% (" + doneCount + "/" + grandTotalSegs + ", " + threads + " threads)... Click to cancel"
+        );
+      }
 
       log(
-        "HLS multi-thread start: segments=" +
-          totalSegs +
+        "HLS multi-thread start: videoSegs=" +
+          vMedia.segments.length +
+          ", audioSegs=" +
+          (hasAudio ? aMedia.segments.length : 0) +
           ", ext=" +
-          ext +
+          vMedia.ext +
           ", threads=" +
           threads +
           ", opfs=" +
@@ -2821,127 +2999,82 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
         4
       );
 
-      var tempPromise = opfsApi ? opfsApi.createTempFile("hls") : Promise.resolve(null);
+      var audioThreads = hasAudio ? Math.min(2, Math.max(1, Math.floor(threads / 3))) : 0;
+      var videoThreads = Math.max(1, threads - audioThreads);
 
-      return tempPromise.then(function (temp) {
+      var pV = downloadHlsTrackToOpfsOrMemory(vMedia, videoThreads, opfsApi, "hls_v", onSegDone);
+      var pA = hasAudio
+        ? downloadHlsTrackToOpfsOrMemory(aMedia, audioThreads, opfsApi, "hls_a", onSegDone)
+        : Promise.resolve(null);
+
+      return Promise.all([pV, pA, resolveVideoTitle(video)]).then(function (res) {
+        var vRes = res[0];
+        var aRes = res[1];
+        var title = res[2];
         if (aborted) {
-          if (temp) {
-            try {
-              temp.writable.abort().catch(function () {});
-            } catch (e) {}
-            opfsApi.removeFile(temp.name);
+          if (opfsApi) {
+            if (vRes && vRes.mode === "opfs") opfsApi.removeFile(vRes.name);
+            if (aRes && aRes.mode === "opfs") opfsApi.removeFile(aRes.name);
           }
           return;
         }
+        video.vsc.downloadJob = null;
 
-        var useOpfs = Boolean(temp);
-        var doneCount = 0;
-        var nextIdx = 0;
-        var nextWriteIdx = 0;
-        var pending = new Map(); // idx -> Uint8Array (for ordered OPFS flush)
-        var memResults = useOpfs ? null : new Array(totalSegs);
-        var writeChain = Promise.resolve();
-
-        function flushOrderedToOpfs() {
-          while (pending.has(nextWriteIdx)) {
-            var segBytes = pending.get(nextWriteIdx);
-            pending.delete(nextWriteIdx);
-            nextWriteIdx++;
-            (function (chunk) {
-              writeChain = writeChain.then(function () {
-                if (aborted) return;
-                return opfsApi.write(temp.writable, chunk);
-              });
-            })(segBytes);
-          }
-        }
-
-        function runWorker() {
-          if (aborted) return Promise.reject(new Error("Aborted"));
-          if (nextIdx >= totalSegs) return Promise.resolve();
-          var idx = nextIdx++;
-          return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0).then(function (bytes) {
-            if (aborted) throw new Error("Aborted");
-            if (idx === 0 && ext === "ts" && isFmp4Bytes(bytes)) {
-              ext = "mp4";
-            }
-            if (ext === "ts") {
-              bytes = stripTsLeadingGarbage(bytes);
-            }
-            doneCount++;
-            var pct = Math.min(99, Math.round((doneCount / totalSegs) * 100));
-            var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
-            setDownloadButtonState(
-              video,
-              "active",
-              tag,
-              "HLS " + pct + "% (" + doneCount + "/" + totalSegs + ", " + threads + " threads)... Click to cancel"
-            );
-
-            if (useOpfs) {
-              pending.set(idx, bytes);
-              flushOrderedToOpfs();
-              // Backpressure: if many out-of-order segments are waiting, wait for writeChain
-              if (pending.size > threads * 2) {
-                return writeChain.then(runWorker);
-              }
-            } else {
-              memResults[idx] = bytes;
-            }
-            return runWorker();
-          });
-        }
-
-        var workerCount = Math.min(Math.max(1, threads), totalSegs);
-        var workers = [];
-        for (var w = 0; w < workerCount; w++) {
-          workers.push(runWorker());
-        }
-
-        return Promise.all([Promise.all(workers), resolveVideoTitle(video)])
-          .then(function (pair) {
-            var title = pair[1];
-            if (aborted) {
-              if (temp) {
-                try {
-                  temp.writable.abort().catch(function () {});
-                } catch (e) {}
-                opfsApi.removeFile(temp.name);
-              }
+        // Separate video + audio fMP4 HLS -> lossless mux into one .mp4!
+        if (aRes && vRes.mode === "opfs" && aRes.mode === "opfs" && opfsApi) {
+          setDownloadButtonState(video, "active", "Mux", "Merging HLS video & audio on disk...");
+          return opfsApi.muxFmp4FilesToOpfs(vRes.file, aRes.file).then(function (muxed) {
+            if (muxed && muxed.file && muxed.file.size > 0) {
+              opfsApi.removeFile(vRes.name);
+              opfsApi.removeFile(aRes.name);
+              opfsApi.scheduleRemove(muxed.name, 180000);
+              triggerBlobDownload(muxed.file, title + ".mp4");
+              flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
               return;
             }
-            if (useOpfs) {
-              flushOrderedToOpfs();
-              return writeChain
-                .then(function () {
-                  return temp.writable.close();
-                })
-                .then(function () {
-                  return temp.handle.getFile();
-                })
-                .then(function (file) {
-                  video.vsc.downloadJob = null;
-                  opfsApi.scheduleRemove(temp.name, 180000);
-                  triggerBlobDownload(file, title + "." + ext);
-                  flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
-                });
-            }
-            video.vsc.downloadJob = null;
-            var mime = ext === "mp4" ? "video/mp4" : "video/mp2t";
-            var blob = new Blob(memResults, { type: mime });
-            memResults.length = 0;
-            triggerBlobDownload(blob, title + "." + ext);
-            flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
-          })
-          .catch(function (err) {
-            if (temp) {
-              try {
-                temp.writable.abort().catch(function () {});
-              } catch (e) {}
-              opfsApi.removeFile(temp.name);
-            }
-            throw err;
+            opfsApi.scheduleRemove(vRes.name, 180000);
+            opfsApi.scheduleRemove(aRes.name, 180000);
+            triggerBlobDownload(vRes.file, title + "." + vRes.ext);
+            setTimeout(function () {
+              triggerBlobDownload(aRes.file, title + " (audio)." + (aRes.ext === "mp4" ? "m4a" : aRes.ext));
+            }, 350);
+            flashDownloadResult(video, "✓", "Saved: " + title);
           });
+        }
+
+        if (aRes && vRes.mode === "memory" && aRes.mode === "memory") {
+          var muxedBlob = capture.muxFmp4Chunks(vRes.chunks, aRes.chunks);
+          if (muxedBlob && muxedBlob.size > 0) {
+            vRes.chunks.length = 0;
+            aRes.chunks.length = 0;
+            triggerBlobDownload(muxedBlob, title + ".mp4");
+            flashDownloadResult(video, "✓", "Saved: " + title + ".mp4");
+            return;
+          }
+          var vBlob = new Blob(vRes.chunks, { type: vRes.ext === "mp4" ? "video/mp4" : "video/mp2t" });
+          var aBlob = new Blob(aRes.chunks, { type: "audio/mp4" });
+          vRes.chunks.length = 0;
+          aRes.chunks.length = 0;
+          triggerBlobDownload(vBlob, title + "." + vRes.ext);
+          setTimeout(function () {
+            triggerBlobDownload(aBlob, title + " (audio).m4a");
+          }, 350);
+          flashDownloadResult(video, "✓", "Saved: " + title);
+          return;
+        }
+
+        // Single muxed HLS track (.ts or .mp4)
+        var finalExt = vRes.ext || "ts";
+        if (vRes.mode === "opfs" && opfsApi) {
+          opfsApi.scheduleRemove(vRes.name, 180000);
+          triggerBlobDownload(vRes.file, title + "." + finalExt);
+        } else {
+          var mime = finalExt === "mp4" ? "video/mp4" : "video/mp2t";
+          var blob = new Blob(vRes.chunks, { type: mime });
+          vRes.chunks.length = 0;
+          triggerBlobDownload(blob, title + "." + finalExt);
+        }
+        flashDownloadResult(video, "✓", "Saved: " + title + "." + finalExt);
       });
     })
     .catch(function (err) {
@@ -2980,14 +3113,22 @@ function downloadVideo(video) {
     return;
   }
 
-  // 2. DASH single-file Range URLs (e.g. Bilibili .m4s): multi-threaded Range + lossless fMP4 mux
-  // 3. HLS .m3u8 playlists (e.g. supjav / JWPlayer / Pornhub): multi-threaded segment fetch + AES-128 + OPFS
+  // 2. HLS .m3u8 playlists FIRST (so fMP4 HLS .m4s segments are never mistaken for single-file DASH!)
+  // 3. DASH single-file Range URLs (e.g. Bilibili .m4s): multi-threaded Range + lossless fMP4 mux
   // 4. Fallback: on-demand MSE recording
-  tryDownloadDashMultiThreaded(video, info, function () {
+  var hasHls =
+    typeof capture.getHlsPlaylists === "function" && capture.getHlsPlaylists().length > 0;
+  if (hasHls) {
     tryDownloadHlsMultiThreaded(video, function () {
       log("downloadVideo: falling back to on-demand MSE recording", 4);
       startMseAcceleratedBuffering(video);
     });
+    return;
+  }
+
+  tryDownloadDashMultiThreaded(video, info, function () {
+    log("downloadVideo: falling back to on-demand MSE recording", 4);
+    startMseAcceleratedBuffering(video);
   });
 }
 
