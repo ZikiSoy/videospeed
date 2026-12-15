@@ -1698,27 +1698,41 @@ function parseContentRangeTotalSize(headerVal) {
 }
 
 function smartFetch(url, extraOpts) {
-  var base = Object.assign({}, extraOpts || {});
+  var useContentFetch =
+    typeof content !== "undefined" && content && typeof content.fetch === "function";
+  var fetchFn = useContentFetch ? content.fetch.bind(content) : fetch;
+  var base = {};
+  if (extraOpts) {
+    if (extraOpts.method) base.method = extraOpts.method;
+    if (extraOpts.headers) base.headers = extraOpts.headers;
+    // Only pass AbortSignal to same-compartment fetch; content.fetch handles abort via flag
+    if (extraOpts.signal && !useContentFetch) base.signal = extraOpts.signal;
+    if (extraOpts.credentials) base.credentials = extraOpts.credentials;
+  }
   if (!base.credentials) {
     // Use "same-origin" first so cross-origin CDNs with Access-Control-Allow-Origin: *
     // (standard for HLS/DASH CDNs) do NOT fail with CORS NetworkError.
     base.credentials = "same-origin";
   }
-  return fetch(url, base).then(
+  return fetchFn(url, base).then(
     function (resp) {
       if ((resp.status === 401 || resp.status === 403) && base.credentials !== "include") {
         var retryOpts = Object.assign({}, base, { credentials: "include" });
-        return fetch(url, retryOpts).catch(function () {
+        return fetchFn(url, retryOpts).catch(function () {
           return resp;
         });
       }
       return resp;
     },
     function (err) {
-      if (base.signal && base.signal.aborted) {
+      if (extraOpts && extraOpts.signal && extraOpts.signal.aborted) {
         throw new Error("Aborted");
       }
-      throw new Error(String(err));
+      var msg = "NetworkError";
+      try {
+        msg = String(err && err.message ? err.message : err);
+      } catch (e) {}
+      throw new Error(msg);
     }
   );
 }
