@@ -2253,10 +2253,11 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
     }
   };
 
+  var dashStartTag = threads > 1 ? threads + "× 0%" : "0%";
   setDownloadButtonState(
     video,
     "active",
-    "0%",
+    dashStartTag,
     "Probing DASH streams (" + threads + " threads)... Click to cancel"
   );
 
@@ -2715,10 +2716,11 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
     }
   };
 
+  var startTag = threads > 1 ? threads + "× 0%" : "0%";
   setDownloadButtonState(
     video,
     "active",
-    "0%",
+    startTag,
     "Resolving HLS playlist (" + threads + " threads)... Click to cancel"
   );
 
