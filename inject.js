@@ -3040,7 +3040,8 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
       });
     })
     .catch(function (err) {
-      if (signal && signal.aborted) throw err;
+      var safeErr = new Error(String(err && err.message ? err.message : err));
+      if (signal && signal.aborted) throw safeErr;
       var tries = attempt || 0;
       if (tries < 2) {
         return new Promise(function (resolve) {
@@ -3049,7 +3050,7 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
           return fetchHlsSegmentBytes(seg, keyCache, signal, tries + 1);
         });
       }
-      throw err;
+      throw safeErr;
     });
 }
 
@@ -3174,6 +3175,8 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
   function downloadHlsTrackToOpfsOrMemory(media, trackThreads, opfsApi, prefix, onSegDone) {
     var segments = media.segments;
     var totalSegs = segments.length;
+    var maxSkips = Math.max(2, Math.floor(totalSegs * 0.05));
+    var skippedSegs = 0;
     var ext = media.ext || "ts";
     var keyCache = new Map();
     var tempPromise = opfsApi ? opfsApi.createTempFile(prefix) : Promise.resolve(null);
@@ -3201,12 +3204,14 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
           var segBytes = pending.get(nextWriteIdx);
           pending.delete(nextWriteIdx);
           nextWriteIdx++;
-          (function (chunk) {
-            writeChain = writeChain.then(function () {
-              if (aborted) return;
-              return opfsApi.write(temp.writable, chunk);
-            });
-          })(segBytes);
+          if (segBytes && segBytes.byteLength > 0) {
+            (function (chunk) {
+              writeChain = writeChain.then(function () {
+                if (aborted) return;
+                return opfsApi.write(temp.writable, chunk);
+              });
+            })(segBytes);
+          }
         }
       }
 
@@ -3214,27 +3219,44 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
         if (aborted) return Promise.reject(new Error("Aborted"));
         if (nextIdx >= totalSegs) return Promise.resolve();
         var idx = nextIdx++;
-        return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0).then(function (bytes) {
-          if (aborted) throw new Error("Aborted");
-          if (idx === 0 && ext === "ts" && isFmp4Bytes(bytes)) {
-            ext = "mp4";
-          }
-          if (ext === "ts") {
-            bytes = stripTsLeadingGarbage(bytes);
-          }
-          if (onSegDone) onSegDone();
-
-          if (useOpfs) {
-            pending.set(idx, bytes);
-            flushOrderedToOpfs();
-            if (pending.size > trackThreads * 2) {
-              return writeChain.then(runWorker);
+        return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0)
+          .catch(function (err) {
+            if (aborted) throw err;
+            var msg = String(err && err.message ? err.message : err);
+            if (
+              (msg.indexOf("Segment HTTP 404") !== -1 || msg.indexOf("Segment HTTP 410") !== -1) &&
+              !segments[idx].isMap &&
+              skippedSegs < maxSkips
+            ) {
+              skippedSegs++;
+              return new Uint8Array(0);
             }
-          } else {
-            memResults[idx] = bytes;
-          }
-          return runWorker();
-        });
+            throw new Error(msg);
+          })
+          .then(function (bytes) {
+            if (aborted) throw new Error("Aborted");
+            if (bytes.byteLength > 0) {
+              var segIsFmp4 = isFmp4Bytes(bytes);
+              if (idx === 0 && ext === "ts" && segIsFmp4) {
+                ext = "mp4";
+              }
+              if (ext === "ts" && !segIsFmp4) {
+                bytes = stripTsLeadingGarbage(bytes);
+              }
+            }
+            if (onSegDone) onSegDone();
+
+            if (useOpfs) {
+              pending.set(idx, bytes);
+              flushOrderedToOpfs();
+              if (pending.size > trackThreads * 2) {
+                return writeChain.then(runWorker);
+              }
+            } else {
+              memResults[idx] = bytes;
+            }
+            return runWorker();
+          });
       }
 
       var workerCount = Math.min(Math.max(1, trackThreads), totalSegs);

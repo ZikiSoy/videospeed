@@ -1541,7 +1541,7 @@ function runHlsJob(job, signal, emit, tracker) {
     });
   }
 
-  function resolveMediaPlaylists() {
+  function resolveVariantList() {
     var masterItem = playlists.find(function (p) {
       return !p.isMedia || (p.text && p.text.indexOf("#EXT-X-STREAM-INF") !== -1);
     });
@@ -1550,35 +1550,54 @@ function runHlsJob(job, signal, emit, tracker) {
     return loadPlaylistText(chosen).then(function (loaded) {
       var parsed = parseM3u8Playlist(loaded.text, loaded.url);
       if (parsed.isMaster && parsed.variants && parsed.variants.length) {
-        var vUrl = parsed.variants[0].url;
-        var aUrl = parsed.audioUrl || null;
-        var cachedV = playlists.find(function (p) {
-          return p.url === vUrl && p.text;
-        });
-        var cachedA = aUrl
-          ? playlists.find(function (p) {
-              return p.url === aUrl && p.text;
-            })
-          : null;
-        var pV = loadPlaylistText(cachedV || { url: vUrl, text: null }).then(function (sub) {
-          return parseM3u8Playlist(sub.text, sub.url);
-        });
-        var pA = aUrl
-          ? loadPlaylistText(cachedA || { url: aUrl, text: null }).then(function (sub) {
-              return parseM3u8Playlist(sub.text, sub.url);
-            })
-          : Promise.resolve(null);
-        return Promise.all([pV, pA]).then(function (pair) {
-          return { video: pair[0], audio: pair[1] };
-        });
+        return {
+          isMaster: true,
+          variants: parsed.variants,
+          audioUrl: parsed.audioUrl || null
+        };
       }
-      return { video: parsed, audio: null };
+      return { isMaster: false, video: parsed, audio: null };
+    });
+  }
+
+  function loadVariantPair(vUrl, aUrl) {
+    var cachedV = playlists.find(function (p) {
+      return p.url === vUrl && p.text;
+    });
+    var cachedA = aUrl
+      ? playlists.find(function (p) {
+          return p.url === aUrl && p.text;
+        })
+      : null;
+    var pV = loadPlaylistText(cachedV || { url: vUrl, text: null }).then(function (sub) {
+      return parseM3u8Playlist(sub.text, sub.url);
+    });
+    var pA = aUrl
+      ? loadPlaylistText(cachedA || { url: aUrl, text: null }).then(function (sub) {
+          return parseM3u8Playlist(sub.text, sub.url);
+        })
+      : Promise.resolve(null);
+    return Promise.all([pV, pA]).then(function (pair) {
+      return { video: pair[0], audio: pair[1] };
+    });
+  }
+
+  function fetchHlsSegmentOrSkip(seg, keyCache, localSignal, ctx) {
+    return fetchHlsSegmentBytes(seg, keyCache, localSignal, ctx, 0).catch(function (err) {
+      if (localSignal && localSignal.aborted) throw err;
+      var msg = String(err || "");
+      if (msg.indexOf("Segment HTTP 404") !== -1 || msg.indexOf("Segment HTTP 410") !== -1) {
+        return { skipped: true, error: msg };
+      }
+      throw err;
     });
   }
 
   function downloadHlsTrack(media, trackThreads, opfsApi, prefix, onSegDone, onWorkerDone) {
     var segments = media.segments;
     var totalSegs = segments.length;
+    var maxSkips = Math.max(2, Math.floor(totalSegs * 0.05));
+    var skippedSegs = 0;
     var ext = media.ext || "ts";
     var keyCache = new Map();
     var tempPromise = opfsApi ? opfsApi.createTempFile(prefix) : Promise.resolve(null);
@@ -1615,12 +1634,14 @@ function runHlsJob(job, signal, emit, tracker) {
           var segBytes = pending.get(nextWriteIdx);
           pending.delete(nextWriteIdx);
           nextWriteIdx++;
-          (function (chunk) {
-            writeChain = writeChain.then(function () {
-              if (localSignal && localSignal.aborted) return;
-              return opfsApi.write(temp.writable, chunk);
-            });
-          })(segBytes);
+          if (segBytes && segBytes.byteLength > 0) {
+            (function (chunk) {
+              writeChain = writeChain.then(function () {
+                if (localSignal && localSignal.aborted) return;
+                return opfsApi.write(temp.writable, chunk);
+              });
+            })(segBytes);
+          }
         }
       }
 
@@ -1631,14 +1652,24 @@ function runHlsJob(job, signal, emit, tracker) {
           return Promise.resolve();
         }
         var idx = nextIdx++;
-        return fetchHlsSegmentBytes(segments[idx], keyCache, localSignal, ctx, 0).then(function (bytes) {
+        return fetchHlsSegmentOrSkip(segments[idx], keyCache, localSignal, ctx).then(function (res) {
           if (localSignal && localSignal.aborted) throw new Error("Aborted");
-          var segIsFmp4 = isFmp4Bytes(bytes);
-          if (idx === 0 && ext === "ts" && segIsFmp4) {
-            ext = "mp4";
-          }
-          if (ext === "ts" && !segIsFmp4) {
-            bytes = stripTsLeadingGarbage(bytes);
+          var bytes;
+          if (res && res.skipped) {
+            skippedSegs++;
+            if (skippedSegs > maxSkips || segments[idx].isMap) {
+              throw new Error(res.error || "Too many 404 segments");
+            }
+            bytes = new Uint8Array(0);
+          } else {
+            bytes = res;
+            var segIsFmp4 = isFmp4Bytes(bytes);
+            if (idx === 0 && ext === "ts" && segIsFmp4) {
+              ext = "mp4";
+            }
+            if (ext === "ts" && !segIsFmp4) {
+              bytes = stripTsLeadingGarbage(bytes);
+            }
           }
           if (onSegDone) onSegDone(bytes.byteLength, workerIdx);
 
@@ -1701,8 +1732,7 @@ function runHlsJob(job, signal, emit, tracker) {
     });
   }
 
-  return resolveMediaPlaylists()
-    .then(function (resolved) {
+  function executeResolvedPair(resolved) {
       if (signal && signal.aborted) throw new Error("Aborted");
       var vMedia = resolved.video;
       var aMedia =
@@ -1716,19 +1746,13 @@ function runHlsJob(job, signal, emit, tracker) {
         !vMedia.segments ||
         !vMedia.segments.length
       ) {
-        if (tracker) tracker.dismiss();
-        emit({ type: "fallback", reason: "Unsupported or empty HLS playlist" });
-        return;
+        throw new Error("Unsupported or empty HLS playlist");
       }
       if (aMedia && aMedia.unsupportedEncryption) {
-        if (tracker) tracker.dismiss();
-        emit({ type: "fallback", reason: "Unsupported HLS audio encryption" });
-        return;
+        throw new Error("Unsupported HLS audio encryption");
       }
       if (!vMedia.hasEndList && !vMedia.isVod && vMedia.segments.length < 3) {
-        if (tracker) tracker.dismiss();
-        emit({ type: "fallback", reason: "Live HLS playlist" });
-        return;
+        throw new Error("Live HLS playlist");
       }
 
       var opfsApi = useOpfs && VscMuxer && VscMuxer.opfs ? VscMuxer.opfs : null;
@@ -1887,6 +1911,33 @@ function runHlsJob(job, signal, emit, tracker) {
           }
         );
       });
+  }
+
+  return resolveVariantList()
+    .then(function (info) {
+      if (signal && signal.aborted) throw new Error("Aborted");
+      if (!info.isMaster) {
+        return executeResolvedPair(info);
+      }
+      // Try variants from highest bitrate down; if one has dead/404 segments, fall back to the next variant
+      var vIdx = 0;
+      function tryNextVariant() {
+        if (signal && signal.aborted) throw new Error("Aborted");
+        if (vIdx >= info.variants.length) {
+          throw new Error("All HLS variants failed");
+        }
+        var variant = info.variants[vIdx++];
+        return loadVariantPair(variant.url, info.audioUrl)
+          .then(executeResolvedPair)
+          .catch(function (err) {
+            if (signal && signal.aborted) throw err;
+            if (vIdx < info.variants.length) {
+              return tryNextVariant();
+            }
+            throw err;
+          });
+      }
+      return tryNextVariant();
     })
     .catch(function (err) {
       if (signal && signal.aborted) return;
