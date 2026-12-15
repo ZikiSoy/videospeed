@@ -2644,6 +2644,29 @@ function parseM3u8Playlist(text, baseUrl) {
   };
 }
 
+function stripTsLeadingGarbage(bytes) {
+  if (!bytes || bytes.length < 188) return bytes;
+  // Already aligned on MPEG-TS 188-byte packet sync boundary
+  if (bytes[0] === 0x47 && (bytes.length < 189 || bytes[188] === 0x47)) {
+    return bytes;
+  }
+  // Many HLS CDNs disguise .ts segments with a fake PNG/GIF/JPEG header before 0x47.
+  // Scan up to 4 KB for a verified 3-packet MPEG-TS sync triplet (0x47 every 188 bytes).
+  var maxScan = Math.min(bytes.length - 377, 4096);
+  for (var i = 1; i <= maxScan; i++) {
+    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47 && bytes[i + 376] === 0x47) {
+      return bytes.subarray(i);
+    }
+  }
+  return bytes;
+}
+
+function isFmp4Bytes(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  var t = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+  return t === "ftyp" || t === "styp" || t === "moof" || t === "sidx";
+}
+
 function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
   var opts = {};
   if (signal) opts.signal = signal;
@@ -2839,6 +2862,12 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
           var idx = nextIdx++;
           return fetchHlsSegmentBytes(segments[idx], keyCache, signal, 0).then(function (bytes) {
             if (aborted) throw new Error("Aborted");
+            if (idx === 0 && ext === "ts" && isFmp4Bytes(bytes)) {
+              ext = "mp4";
+            }
+            if (ext === "ts") {
+              bytes = stripTsLeadingGarbage(bytes);
+            }
             doneCount++;
             var pct = Math.min(99, Math.round((doneCount / totalSegs) * 100));
             var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
