@@ -243,6 +243,14 @@
           </div>
 
           <div class="row setting-row">
+            <label for="backgroundDownload">
+              <span class="setting-title">Background download</span>
+              <span class="setting-help">Run multi-threaded HLS, DASH, and direct downloads in the extension background process. Avoids browser sandbox errors and continues even if you close the tab.</span>
+            </label>
+            <input id="backgroundDownload" type="checkbox" class="toggle" checked />
+          </div>
+
+          <div class="row setting-row">
             <label for="multiThreadDownload">
               <span class="setting-title">Multi-threaded downloads</span>
               <span class="setting-help">Use concurrent HTTP Range connections for direct videos and DASH streams. Disable to force single-threaded downloads.</span>

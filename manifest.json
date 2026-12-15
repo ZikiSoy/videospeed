@@ -18,9 +18,9 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage", "downloads"],
+  "permissions": ["storage", "downloads", "<all_urls>", "webRequest", "webRequestBlocking"],
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["fmp4-muxer.js", "background.js"]
   },
   "options_ui": {
     "page": "options.html",

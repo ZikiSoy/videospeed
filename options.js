@@ -11,6 +11,7 @@ var tcDefaults = {
   debugLogging: false, // default: false
   controllerOpacity: 0.3, // default: 0.3
   videoCacheTime: 10, // default: 10 minutes cache
+  backgroundDownload: true, // default: run multi-threaded downloads in background script
   multiThreadDownload: true, // default: enabled
   downloadThreads: 4, // default: 4 concurrent Range threads
   opfsDownload: true, // experimental: OPFS disk staging for large downloads
@@ -262,6 +263,7 @@ function save_options() {
   var startHidden = document.getElementById("startHidden").checked;
   var controllerOpacity = document.getElementById("controllerOpacity").value;
   var videoCacheTime = Number(document.getElementById("videoCacheTime").value);
+  var backgroundDownload = document.getElementById("backgroundDownload").checked;
   var multiThreadDownload = document.getElementById("multiThreadDownload").checked;
   var downloadThreads = Number(document.getElementById("downloadThreads").value);
   if (!isFinite(downloadThreads) || downloadThreads < 1) downloadThreads = 1;
@@ -293,6 +295,7 @@ function save_options() {
       startHidden: startHidden,
       controllerOpacity: controllerOpacity,
       videoCacheTime: isNaN(videoCacheTime) ? 10 : videoCacheTime,
+      backgroundDownload: backgroundDownload,
       multiThreadDownload: multiThreadDownload,
       downloadThreads: downloadThreads,
       opfsDownload: opfsDownload,
@@ -323,6 +326,8 @@ function restore_options() {
       storage.controllerOpacity;
     document.getElementById("videoCacheTime").value =
       storage.videoCacheTime !== undefined ? storage.videoCacheTime : 10;
+    document.getElementById("backgroundDownload").checked =
+      storage.backgroundDownload !== undefined ? Boolean(storage.backgroundDownload) : true;
     var mtChecked =
       storage.multiThreadDownload !== undefined ? Boolean(storage.multiThreadDownload) : true;
     document.getElementById("multiThreadDownload").checked = mtChecked;

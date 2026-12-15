@@ -37,6 +37,7 @@ var tc = {
     startHidden: false, 
     debugLogging: false,
     controllerOpacity: 0.3, 
+    backgroundDownload: true,
     multiThreadDownload: true,
     downloadThreads: 4,
     opfsDownload: true,
@@ -191,6 +192,7 @@ chrome.storage.sync.get(tc.settings, function (storage) {
       debugLogging: tc.settings.debugLogging,
       enabled: tc.settings.enabled,
       controllerOpacity: tc.settings.controllerOpacity,
+      backgroundDownload: tc.settings.backgroundDownload,
       multiThreadDownload: tc.settings.multiThreadDownload,
       downloadThreads: tc.settings.downloadThreads,
       opfsDownload: tc.settings.opfsDownload,
@@ -207,6 +209,8 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   tc.settings.debugLogging = Boolean(storage.debugLogging);
   tc.settings.logLevel = tc.settings.debugLogging ? 5 : 3;
   tc.settings.controllerOpacity = Number(storage.controllerOpacity);
+  tc.settings.backgroundDownload =
+    storage.backgroundDownload !== undefined ? Boolean(storage.backgroundDownload) : true;
   tc.settings.multiThreadDownload =
     storage.multiThreadDownload !== undefined ? Boolean(storage.multiThreadDownload) : true;
   tc.settings.downloadThreads =
@@ -218,6 +222,9 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener(function (changes, area) {
       if (area !== "sync") return;
+      if (changes.backgroundDownload) {
+        tc.settings.backgroundDownload = Boolean(changes.backgroundDownload.newValue);
+      }
       if (changes.multiThreadDownload) {
         tc.settings.multiThreadDownload = Boolean(changes.multiThreadDownload.newValue);
       }
@@ -1737,6 +1744,130 @@ function smartFetch(url, extraOpts) {
   );
 }
 
+function safeCopyBytes(raw) {
+  if (!raw) return new Uint8Array(0);
+  var capture = window.__vscCapture;
+  if (capture && typeof capture.copyBytes === "function") {
+    var copied = capture.copyBytes(raw);
+    if (copied) return copied;
+    try {
+      if (raw.byteLength === 0) return new Uint8Array(0);
+    } catch (e) {}
+  }
+  try {
+    if (raw instanceof Uint8Array) return raw.slice();
+    if (ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
+    }
+    return new Uint8Array(raw).slice();
+  } catch (e) {
+    return new Uint8Array(0);
+  }
+}
+
+function startBackgroundDownloadJob(video, job, onFallback) {
+  if (
+    !tc.settings.backgroundDownload ||
+    typeof chrome === "undefined" ||
+    !chrome.runtime ||
+    typeof chrome.runtime.connect !== "function"
+  ) {
+    return false;
+  }
+
+  var port;
+  try {
+    port = chrome.runtime.connect({ name: "vsc-bg-download" });
+  } catch (e) {
+    log("Failed to connect to background downloader: " + e, 4);
+    return false;
+  }
+
+  var finished = false;
+  video.vsc.downloadJob = {
+    cancel: function (userInitiated) {
+      if (finished) return;
+      finished = true;
+      video.vsc.downloadJob = null;
+      // Only abort the background job when explicitly cancelled by the user.
+      // SPA DOM removals call cancel(false) so background downloads keep running.
+      if (userInitiated !== false) {
+        try {
+          port.postMessage({ type: "cancel" });
+        } catch (e) {}
+      }
+      try {
+        port.disconnect();
+      } catch (e) {}
+      setDownloadButtonState(video, "idle", "↓", "Download video");
+    }
+  };
+
+  port.onMessage.addListener(function (msg) {
+    if (finished || !msg) return;
+    if (msg.type === "progress") {
+      setDownloadButtonState(video, "active", msg.text || "...", msg.title || "Downloading...");
+      return;
+    }
+    if (msg.type === "done") {
+      finished = true;
+      video.vsc.downloadJob = null;
+      try {
+        port.disconnect();
+      } catch (e) {}
+      flashDownloadResult(video, "✓", "Saved: " + (msg.filename || "video"));
+      return;
+    }
+    if (msg.type === "fallback") {
+      finished = true;
+      video.vsc.downloadJob = null;
+      try {
+        port.disconnect();
+      } catch (e) {}
+      log("Background download requested fallback: " + (msg.reason || ""), 4);
+      if (typeof onFallback === "function") {
+        onFallback();
+      } else {
+        flashDownloadResult(video, "!", "Download failed");
+      }
+      return;
+    }
+    if (msg.type === "error") {
+      finished = true;
+      video.vsc.downloadJob = null;
+      try {
+        port.disconnect();
+      } catch (e) {}
+      log("Background download error: " + (msg.error || ""), 3);
+      flashDownloadResult(video, "!", "Download failed");
+    }
+  });
+
+  port.onDisconnect.addListener(function () {
+    if (finished) return;
+    finished = true;
+    video.vsc.downloadJob = null;
+    log("Background download port disconnected unexpectedly", 4);
+    if (typeof onFallback === "function") {
+      onFallback();
+    } else {
+      setDownloadButtonState(video, "idle", "↓", "Download video");
+    }
+  });
+
+  try {
+    port.postMessage({ type: "start", job: job });
+    return true;
+  } catch (e) {
+    finished = true;
+    video.vsc.downloadJob = null;
+    try {
+      port.disconnect();
+    } catch (e2) {}
+    return false;
+  }
+}
+
 function probeRangeSupport(url, signal, knownTotalSize) {
   var probeEnd = 65535;
   var timeoutCtrl = typeof AbortController === "function" ? new AbortController() : null;
@@ -1783,7 +1914,7 @@ function probeRangeSupport(url, signal, knownTotalSize) {
         0;
 
       return resp.arrayBuffer().then(function (ab) {
-        var firstBytes = new Uint8Array(ab);
+        var firstBytes = safeCopyBytes(ab);
         if (totalSize > 0) {
           return {
             supported: true,
@@ -1832,7 +1963,7 @@ function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, attempt) {
       }
       if (!resp.body || typeof resp.body.getReader !== "function") {
         return resp.arrayBuffer().then(function (ab) {
-          var u8 = new Uint8Array(ab);
+          var u8 = safeCopyBytes(ab);
           if (onDeltaBytes) onDeltaBytes(u8.byteLength);
           return u8;
         });
@@ -1853,7 +1984,7 @@ function fetchSingleRangeChunk(url, start, end, signal, onDeltaBytes, attempt) {
             }
             return merged;
           }
-          var val = res.value;
+          var val = safeCopyBytes(res.value);
           parts.push(val);
           got += val.byteLength;
           if (onDeltaBytes) onDeltaBytes(val.byteLength);
@@ -2104,7 +2235,7 @@ function downloadDirectVideo(video, src) {
               firstBytes: firstBytes
             };
           }
-          var val = res.value;
+          var val = safeCopyBytes(res.value);
           if (!firstBytes && val && val.length) {
             firstBytes = val.slice(0, Math.min(val.length, 256));
           }
@@ -2137,6 +2268,28 @@ function downloadDirectVideo(video, src) {
 
   resolveVideoTitle(video).then(function (title) {
     if (aborted) return;
+
+    if (tc.settings.backgroundDownload) {
+      var bgJob = {
+        kind: "direct",
+        url: src,
+        title: title,
+        ext: guessExtFromUrl(src) || "mp4",
+        threads: threads,
+        useOpfs: Boolean(tc.settings.opfsDownload),
+        referer: location.href,
+        origin: location.origin
+      };
+      if (
+        startBackgroundDownloadJob(video, bgJob, function () {
+          log("Direct background download fell back to browser download", 4);
+          triggerUrlDownloadFallback(src, title + "." + bgJob.ext);
+          flashDownloadResult(video, "✓", "Download started");
+        })
+      ) {
+        return;
+      }
+    }
 
     var startPromise =
       threads > 1
@@ -2341,6 +2494,43 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
         threads,
       4
     );
+
+    if (tc.settings.backgroundDownload) {
+      resolveVideoTitle(video).then(function (title) {
+        if (aborted) return;
+        var bgDashJob = {
+          kind: "dash",
+          title: title,
+          threads: threads,
+          useOpfs: Boolean(tc.settings.opfsDownload),
+          referer: location.href,
+          origin: location.origin,
+          videoTrack: {
+            url: videoTrack.url,
+            totalSize: videoTrack.totalSize,
+            contentType: videoTrack.contentType,
+            ext: guessExtFromMimeAndUrl(videoTrack.contentType, videoTrack.url, videoTrack.firstBytes)
+          },
+          audioTrack: audioTrack
+            ? {
+                url: audioTrack.url,
+                totalSize: audioTrack.totalSize,
+                contentType: audioTrack.contentType,
+                ext: guessExtFromMimeAndUrl(
+                  audioTrack.contentType,
+                  audioTrack.url,
+                  audioTrack.firstBytes
+                )
+              }
+            : null
+        };
+        if (!startBackgroundDownloadJob(video, bgDashJob, onFallback)) {
+          video.vsc.downloadJob = null;
+          onFallback();
+        }
+      });
+      return;
+    }
 
     var grandTotal = videoTrack.totalSize + (audioTrack ? audioTrack.totalSize : 0);
     var received = 0;
@@ -2716,7 +2906,8 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
         return r.arrayBuffer();
       })
       .then(function (ab) {
-        return crypto.subtle.importKey("raw", ab, { name: "AES-CBC" }, false, ["decrypt"]);
+        var keyBytes = safeCopyBytes(ab);
+        return crypto.subtle.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
       });
     keyCache.set(uri, p);
     return p;
@@ -2728,15 +2919,16 @@ function fetchHlsSegmentBytes(seg, keyCache, signal, attempt) {
       return resp.arrayBuffer();
     })
     .then(function (ab) {
+      var segBytes = safeCopyBytes(ab);
       if (!seg.key || seg.key.method !== "AES-128") {
-        return new Uint8Array(ab);
+        return segBytes;
       }
       var iv = seg.key.iv || seqToIvBytes(seg.seq);
       return getCryptoKey(seg.key.uri).then(function (cryptoKey) {
         return crypto.subtle
-          .decrypt({ name: "AES-CBC", iv: iv }, cryptoKey, ab)
+          .decrypt({ name: "AES-CBC", iv: iv }, cryptoKey, segBytes)
           .then(function (plain) {
-            return new Uint8Array(plain);
+            return safeCopyBytes(plain);
           });
       });
     })
@@ -2792,6 +2984,33 @@ function tryDownloadHlsMultiThreaded(video, onFallback) {
     startTag,
     "Resolving HLS playlist (" + threads + " threads)... Click to cancel"
   );
+
+  if (tc.settings.backgroundDownload) {
+    resolveVideoTitle(video).then(function (title) {
+      if (aborted) return;
+      var plainPlaylists = playlists.map(function (p) {
+        return {
+          url: String(p.url || ""),
+          text: typeof p.text === "string" ? p.text : null,
+          isMedia: Boolean(p.isMedia)
+        };
+      });
+      var bgHlsJob = {
+        kind: "hls",
+        title: title,
+        threads: threads,
+        useOpfs: Boolean(tc.settings.opfsDownload),
+        referer: location.href,
+        origin: location.origin,
+        playlists: plainPlaylists
+      };
+      if (!startBackgroundDownloadJob(video, bgHlsJob, onFallback)) {
+        video.vsc.downloadJob = null;
+        onFallback();
+      }
+    });
+    return;
+  }
 
   function loadPlaylistText(item) {
     if (item.text) return Promise.resolve({ url: item.url, text: item.text });

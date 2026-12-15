@@ -1756,8 +1756,13 @@
       }
       msState.recording = true;
       recordingActiveCount++;
-      for (var k = 0; k < msState.buffers.length; k++) {
-        clearSourceBufferForRecapture(msState.buffers[k]);
+      // Avoid external sb.remove() on HLS streams: hls.js maintains an internal
+      // operationQueue and throws in _onSBUpdateStart/_onSBUpdateEnd if an
+      // unexpected remove() fires update events outside its queue.
+      if (hlsPlaylists.size === 0) {
+        for (var k = 0; k < msState.buffers.length; k++) {
+          clearSourceBufferForRecapture(msState.buffers[k]);
+        }
       }
       // If hls.js is tracked, kick-start load from 0
       for (var p = 0; p < players.length; p++) {
@@ -2032,6 +2037,7 @@
       scheduleRemove: scheduleRemoveOpfsFile,
       muxFmp4FilesToOpfs: muxFmp4FilesToOpfs
     },
+    copyBytes: copyBytes,
     detectMp4TrackKind: detectMp4TrackKind,
     muxFmp4Chunks: muxFmp4Tracks,
     mimeToExt: mimeToExt
