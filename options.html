@@ -243,9 +243,17 @@
           </div>
 
           <div class="row setting-row">
+            <label for="multiThreadDownload">
+              <span class="setting-title">Multi-threaded downloads</span>
+              <span class="setting-help">Use concurrent HTTP Range connections for direct videos and DASH streams. Disable to force single-threaded downloads.</span>
+            </label>
+            <input id="multiThreadDownload" type="checkbox" class="toggle" checked />
+          </div>
+
+          <div class="row setting-row">
             <label for="downloadThreads">
               <span class="setting-title">Download threads</span>
-              <span class="setting-help">Concurrent Range connections for direct videos and DASH streams (1 = single-threaded, 4–8 recommended).</span>
+              <span class="setting-help">Number of concurrent Range connections when multi-threaded mode is enabled (4–8 recommended).</span>
             </label>
             <input id="downloadThreads" type="number" min="1" max="16" step="1" value="4" class="input-compact" />
           </div>

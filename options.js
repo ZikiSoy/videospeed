@@ -11,6 +11,7 @@ var tcDefaults = {
   debugLogging: false, // default: false
   controllerOpacity: 0.3, // default: 0.3
   videoCacheTime: 10, // default: 10 minutes cache
+  multiThreadDownload: true, // default: enabled
   downloadThreads: 4, // default: 4 concurrent Range threads
   opfsDownload: true, // experimental: OPFS disk staging for large downloads
   keyBindings: [
@@ -261,6 +262,7 @@ function save_options() {
   var startHidden = document.getElementById("startHidden").checked;
   var controllerOpacity = document.getElementById("controllerOpacity").value;
   var videoCacheTime = Number(document.getElementById("videoCacheTime").value);
+  var multiThreadDownload = document.getElementById("multiThreadDownload").checked;
   var downloadThreads = Number(document.getElementById("downloadThreads").value);
   if (!isFinite(downloadThreads) || downloadThreads < 1) downloadThreads = 1;
   if (downloadThreads > 16) downloadThreads = 16;
@@ -291,6 +293,7 @@ function save_options() {
       startHidden: startHidden,
       controllerOpacity: controllerOpacity,
       videoCacheTime: isNaN(videoCacheTime) ? 10 : videoCacheTime,
+      multiThreadDownload: multiThreadDownload,
       downloadThreads: downloadThreads,
       opfsDownload: opfsDownload,
       keyBindings: keyBindings,
@@ -320,8 +323,12 @@ function restore_options() {
       storage.controllerOpacity;
     document.getElementById("videoCacheTime").value =
       storage.videoCacheTime !== undefined ? storage.videoCacheTime : 10;
+    var mtChecked =
+      storage.multiThreadDownload !== undefined ? Boolean(storage.multiThreadDownload) : true;
+    document.getElementById("multiThreadDownload").checked = mtChecked;
     document.getElementById("downloadThreads").value =
       storage.downloadThreads !== undefined ? storage.downloadThreads : 4;
+    document.getElementById("downloadThreads").disabled = !mtChecked;
     document.getElementById("opfsDownload").checked =
       storage.opfsDownload !== undefined ? Boolean(storage.opfsDownload) : true;
     document.getElementById("blacklist").value = storage.blacklist;
@@ -420,9 +427,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
   document.getElementById("save").addEventListener("click", save_options);
   document.getElementById("add").addEventListener("click", add_shortcut);
-  document
-    .getElementById("restore")
-    .addEventListener("click", restore_defaults);
+  document.getElementById("restore").addEventListener("click", restore_defaults);
+  document.getElementById("multiThreadDownload").addEventListener("change", function (e) {
+    document.getElementById("downloadThreads").disabled = !e.target.checked;
+  });
 
   function eventCaller(event, className, funcName) {
     if (!event.target.classList || !event.target.classList.contains(className)) {

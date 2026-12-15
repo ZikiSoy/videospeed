@@ -53,6 +53,7 @@
   var sbMap = new WeakMap(); // SourceBuffer -> sbState
   var blobUrlMap = new Map(); // blobUrl -> msState
   var recentMsStates = []; // fallback list of recent msStates with data
+  var recordingActiveCount = 0; // >0 while an on-demand MSE recording is in progress
 
   function log() {
     if (!state.debug) return;
@@ -599,7 +600,7 @@
       blobUrl: null,
       buffers: [],
       totalBytes: 0,
-      recording: false,
+      recording: recordingActiveCount > 0,
       createdAt: Date.now()
     };
     msMap.set(ms, msState);
@@ -694,6 +695,9 @@
             };
             sbMap.set(sbWaived, sbState);
             msState.buffers.push(sbState);
+            if (msState.recording && state.opfsEnabled) {
+              initOpfsMseWriter(sbState, msState.buffers.length - 1);
+            }
             if (typeof sbWaived.addEventListener === "function") {
               sbWaived.addEventListener(
                 "updateend",
@@ -1346,13 +1350,25 @@
       .catch(function () {});
   }
 
+  function opfsWrite(writable, data, position) {
+    // Convert Uint8Array to Blob and use seek() + write(Blob) instead of a plain
+    // options dictionary so Firefox Xray never throws "Permission denied to access property 'data'".
+    var payload = data instanceof Blob ? data : new Blob([data]);
+    if (typeof position === "number") {
+      return writable.seek(position).then(function () {
+        return writable.write(payload);
+      });
+    }
+    return writable.write(payload);
+  }
+
   function enqueueOpfsMseWrite(sbState, bytes, chunkMeta) {
     var opfs = sbState.opfs;
     if (!opfs) return;
     opfs.chain = opfs.chain.then(function () {
       if (opfs.closed) return;
       if (opfs.writable && !opfs.failed) {
-        return opfs.writable.write(bytes).catch(function (e) {
+        return opfsWrite(opfs.writable, bytes).catch(function (e) {
           log("OPFS MSE write failed, switching to memory fallback:", e);
           opfs.failed = true;
           chunkMeta.bytes = bytes;
@@ -1593,8 +1609,8 @@
           })
           .then(function (out) {
             if (!out) return null;
-            var chain = out.writable.write(ftyp).then(function () {
-              return out.writable.write(mergedMoov);
+            var chain = opfsWrite(out.writable, ftyp).then(function () {
+              return opfsWrite(out.writable, mergedMoov);
             });
 
             var i = 0;
@@ -1608,11 +1624,12 @@
                 .then(function (ab) {
                   var patched = patchMoofAndGetTfdt(new Uint8Array(ab), frag.trackId).moof;
                   patchMoofSeqNum(patched, seqNum);
-                  return out.writable.write(patched);
+                  return opfsWrite(out.writable, patched);
                 })
                 .then(function () {
                   // Stream mdat directly from disk Blob slice into OPFS output (no RAM copy!)
-                  return out.writable.write(
+                  return opfsWrite(
+                    out.writable,
                     frag.file.slice(frag.mdatOffset, frag.mdatOffset + frag.mdatSize)
                   );
                 })
@@ -1728,6 +1745,7 @@
         }
       }
       msState.recording = true;
+      recordingActiveCount++;
       for (var k = 0; k < msState.buffers.length; k++) {
         clearSourceBufferForRecapture(msState.buffers[k]);
       }
@@ -1743,18 +1761,22 @@
       return true;
     },
     stopRecording: function (video) {
-      var msState = findMsStateForVideo(video);
-      if (!msState) return;
-      msState.recording = false;
-      msState.totalBytes = 0;
-      for (var i = 0; i < msState.buffers.length; i++) {
-        var b = msState.buffers[i];
-        abortOpfsMseWriter(b, false);
-        b.chunks = [];
-        b.hashes.clear();
-        b.totalBytes = 0;
-        b.capturedRanges = [];
-        b.skipNextUpdateEnd = false;
+      if (recordingActiveCount > 0) recordingActiveCount--;
+      // Stop and free all MediaSources that were recording (handles ABR MediaSource swap)
+      for (var m = 0; m < recentMsStates.length; m++) {
+        var st = recentMsStates[m];
+        if (!st.recording && st.totalBytes === 0) continue;
+        st.recording = false;
+        st.totalBytes = 0;
+        for (var i = 0; i < st.buffers.length; i++) {
+          var b = st.buffers[i];
+          abortOpfsMseWriter(b, false);
+          b.chunks = [];
+          b.hashes.clear();
+          b.totalBytes = 0;
+          b.capturedRanges = [];
+          b.skipNextUpdateEnd = false;
+        }
       }
       log("stopped on-demand MSE recording and freed buffers");
     },
@@ -1957,6 +1979,7 @@
         return Boolean(state.opfsEnabled);
       },
       createTempFile: createOpfsTempFile,
+      write: opfsWrite,
       removeFile: removeOpfsFile,
       scheduleRemove: scheduleRemoveOpfsFile,
       muxFmp4FilesToOpfs: muxFmp4FilesToOpfs

@@ -37,6 +37,7 @@ var tc = {
     startHidden: false, 
     debugLogging: false,
     controllerOpacity: 0.3, 
+    multiThreadDownload: true,
     downloadThreads: 4,
     opfsDownload: true,
     keyBindings: [],
@@ -190,6 +191,7 @@ chrome.storage.sync.get(tc.settings, function (storage) {
       debugLogging: tc.settings.debugLogging,
       enabled: tc.settings.enabled,
       controllerOpacity: tc.settings.controllerOpacity,
+      multiThreadDownload: tc.settings.multiThreadDownload,
       downloadThreads: tc.settings.downloadThreads,
       opfsDownload: tc.settings.opfsDownload,
       blacklist: tc.settings.blacklist.replace(regStrip, "")
@@ -205,6 +207,8 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   tc.settings.debugLogging = Boolean(storage.debugLogging);
   tc.settings.logLevel = tc.settings.debugLogging ? 5 : 3;
   tc.settings.controllerOpacity = Number(storage.controllerOpacity);
+  tc.settings.multiThreadDownload =
+    storage.multiThreadDownload !== undefined ? Boolean(storage.multiThreadDownload) : true;
   tc.settings.downloadThreads =
     storage.downloadThreads !== undefined ? Number(storage.downloadThreads) : 4;
   tc.settings.opfsDownload =
@@ -214,6 +218,9 @@ chrome.storage.sync.get(tc.settings, function (storage) {
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener(function (changes, area) {
       if (area !== "sync") return;
+      if (changes.multiThreadDownload) {
+        tc.settings.multiThreadDownload = Boolean(changes.multiThreadDownload.newValue);
+      }
       if (changes.downloadThreads) {
         tc.settings.downloadThreads = Number(changes.downloadThreads.newValue) || 4;
       }
@@ -1677,6 +1684,7 @@ function saveMseCapturedTracks(video) {
 }
 
 function getDownloadThreads() {
+  if (tc.settings.multiThreadDownload === false) return 1;
   var n = Number(tc.settings.downloadThreads);
   if (!isFinite(n) || n < 1) return 1;
   if (n > 16) return 16;
@@ -1926,7 +1934,7 @@ function fetchRangeToOpfsOrMemory(
     if (firstChunkBytes && firstChunkBytes.byteLength > 0) {
       var firstCopy = firstChunkBytes;
       writeChain = writeChain.then(function () {
-        return temp.writable.write({ type: "write", position: 0, data: firstCopy });
+        return opfsApi.write(temp.writable, firstCopy, 0);
       });
       offset = firstChunkBytes.byteLength;
       if (onDeltaBytes) onDeltaBytes(firstChunkBytes.byteLength);
@@ -1955,7 +1963,7 @@ function fetchRangeToOpfsOrMemory(
           // Serialize disk offset writes while keeping network fetches concurrent
           writeChain = writeChain.then(function () {
             if (signal && signal.aborted) return;
-            return temp.writable.write({ type: "write", position: task.start, data: bytes });
+            return opfsApi.write(temp.writable, bytes, task.start);
           });
           return writeChain.then(runWorker);
         }
