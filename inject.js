@@ -2117,10 +2117,11 @@ function downloadDirectVideo(video, src) {
                     if (aborted) return;
                     received += delta;
                     var pct = Math.min(99, Math.round((received / total) * 100));
+                    var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
                     setDownloadButtonState(
                       video,
                       "active",
-                      pct + "%",
+                      tag,
                       "Downloading " + pct + "% (" + threads + " threads)... Click to cancel"
                     );
                   },
@@ -2308,10 +2309,11 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
       if (aborted) return;
       received += n;
       var pct = Math.min(99, Math.round((received / grandTotal) * 100));
+      var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
       setDownloadButtonState(
         video,
         "active",
-        pct + "%",
+        tag,
         "DASH " + pct + "% (" + threads + " threads)... Click to cancel"
       );
     }
