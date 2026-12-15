@@ -553,6 +553,20 @@ function defineVideoController() {
           this.parent.insertBefore(fragment, this.parent.firstChild);
         }
     }
+    var hostParent = wrapper.parentElement;
+    if (hostParent) {
+      try {
+        var pcs = window.getComputedStyle(hostParent);
+        if (
+          pcs &&
+          pcs.position !== "static" &&
+          (parseFloat(pcs.paddingTop) > 40 || hostParent.classList.contains("video-js"))
+        ) {
+          wrapper.classList.add("vsc-abs");
+        }
+      } catch (e) {}
+    }
+
     return wrapper;
   };
 }
@@ -3452,6 +3466,40 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
       video.vsc.downloadJob = null;
       onFallback();
     });
+}
+
+if (chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "vscTriggerDownload") return;
+    if (!tc.mediaElements || !tc.mediaElements.length) return;
+
+    var capture = window.__vscCapture;
+    var best = null;
+    var bestScore = -1;
+    for (var i = 0; i < tc.mediaElements.length; i++) {
+      var v = tc.mediaElements[i];
+      if (!v || !v.vsc) continue;
+      var src = v.currentSrc || v.src || "";
+      var info = capture ? capture.getCaptureInfo(v) : null;
+      if (!src && (!info || !info.hasMediaSource)) continue;
+      var rect = v.getBoundingClientRect ? v.getBoundingClientRect() : { width: 0, height: 0 };
+      var area = Math.max(0, rect.width * rect.height);
+      var score =
+        (v.paused ? 0 : 100000000) +
+        (v.readyState > 0 ? 10000000 : 0) +
+        (info && info.hasMediaSource ? 1000000 : 0) +
+        area;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+
+    if (!best) return; // Let other frames (e.g. video iframes) handle it
+    downloadVideo(best);
+    sendResponse({ ok: true });
+    return true;
+  });
 }
 
 function downloadVideo(video) {

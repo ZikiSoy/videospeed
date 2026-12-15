@@ -19,6 +19,30 @@ document.addEventListener("DOMContentLoaded", function () {
     toggleEnabled(false, settingsSavedReloadMessage);
   });
 
+  var downloadCurrentBtn = document.querySelector("#download-current");
+  if (downloadCurrentBtn) {
+    downloadCurrentBtn.addEventListener("click", function () {
+      if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+      downloadCurrentBtn.disabled = true;
+      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+        var tab = tabs && tabs[0];
+        if (!tab || typeof tab.id !== "number") {
+          downloadCurrentBtn.disabled = false;
+          setStatusMessage("No active tab found");
+          return;
+        }
+        chrome.tabs.sendMessage(tab.id, { type: "vscTriggerDownload" }, function (resp) {
+          downloadCurrentBtn.disabled = false;
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            setStatusMessage("No playable video found on this page");
+            return;
+          }
+          setStatusMessage("Download started");
+        });
+      });
+    });
+  }
+
   chrome.storage.sync.get({ enabled: true }, function (storage) {
     toggleEnabledUI(storage.enabled);
   });

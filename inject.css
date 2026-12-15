@@ -17,6 +17,13 @@
   z-index: 2147483647 !important;
 }
 
+.vsc-controller.vsc-abs,
+.video-js > .vsc-controller {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+}
+
 /* Origin specific overrides */
 /* YouTube player */
 .ytp-hide-info-bar .vsc-controller {
