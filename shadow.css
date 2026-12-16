@@ -5,7 +5,8 @@
 }
 
 :host(:hover) #controls,
-#controller:hover #controls {
+#controller:hover #controls,
+#controller.vsc-touch-open #controls {
   display: inline;
 }
 
@@ -30,7 +31,8 @@
   opacity: 0.7;
 }
 
-#controller:hover > .draggable {
+#controller:hover > .draggable,
+#controller.vsc-touch-open > .draggable {
   margin-right: 0.8em;
 }
 
@@ -104,4 +106,29 @@ button.downloadButton.downloading {
   border-color: #4caf50;
   color: white;
   opacity: 1;
+}
+
+/* Touch / Mobile Firefox adjustments */
+@media (hover: none), (pointer: coarse) {
+  #controller {
+    padding: 6px 8px;
+    margin: 8px 8px 8px 10px;
+    touch-action: none;
+  }
+
+  .draggable {
+    display: inline-block;
+    padding: 2px 6px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  button {
+    padding: 6px 9px;
+    font-size: 15px;
+    line-height: 16px;
+    min-width: 30px;
+    min-height: 30px;
+    margin-right: 3px;
+  }
 }

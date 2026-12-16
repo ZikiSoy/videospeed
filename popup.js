@@ -64,13 +64,17 @@ document.addEventListener("DOMContentLoaded", function () {
     document.querySelector("#disable").classList.toggle("hide", !enabled);
 
     const suffix = `${enabled ? "" : "_disabled"}.png`;
-    chrome.browserAction.setIcon({
-      path: {
-        "19": "icons/icon19" + suffix,
-        "38": "icons/icon38" + suffix,
-        "48": "icons/icon48" + suffix
-      }
-    });
+    if (chrome.browserAction && typeof chrome.browserAction.setIcon === "function") {
+      try {
+        chrome.browserAction.setIcon({
+          path: {
+            "19": "icons/icon19" + suffix,
+            "38": "icons/icon38" + suffix,
+            "48": "icons/icon48" + suffix
+          }
+        });
+      } catch (e) {}
+    }
   }
 
   function settingsSavedReloadMessage(enabled) {

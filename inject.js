@@ -491,13 +491,68 @@ function defineVideoController() {
 
     controller.appendChild(controls);
     shadow.appendChild(controller);
-    shadow.querySelector(".draggable").addEventListener(
+    var draggableEl = shadow.querySelector(".draggable");
+    draggableEl.addEventListener(
       "mousedown",
       (e) => {
         runAction(e.target.dataset["action"], false, e);
         e.stopPropagation();
       },
       true
+    );
+
+    // Touch support (Firefox for Android): tap speed badge to toggle controls, drag to reposition
+    var touchState = null;
+    draggableEl.addEventListener(
+      "touchstart",
+      function (e) {
+        if (!e.touches || e.touches.length !== 1) return;
+        var touch = e.touches[0];
+        touchState = {
+          startX: touch.clientX,
+          startY: touch.clientY,
+          origLeft: parseFloat(controller.style.left) || 0,
+          origTop: parseFloat(controller.style.top) || 0,
+          moved: false
+        };
+        e.stopPropagation();
+      },
+      { passive: true }
+    );
+    draggableEl.addEventListener(
+      "touchmove",
+      function (e) {
+        if (!touchState || !e.touches || e.touches.length !== 1) return;
+        var touch = e.touches[0];
+        var dx = touch.clientX - touchState.startX;
+        var dy = touch.clientY - touchState.startY;
+        if (!touchState.moved && Math.abs(dx) + Math.abs(dy) > 8) {
+          touchState.moved = true;
+          controller.classList.add("dragging");
+        }
+        if (touchState.moved) {
+          controller.style.left = Math.max(0, touchState.origLeft + dx) + "px";
+          controller.style.top = Math.max(0, touchState.origTop + dy) + "px";
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      { passive: false }
+    );
+    draggableEl.addEventListener(
+      "touchend",
+      function (e) {
+        if (!touchState) return;
+        var wasMoved = touchState.moved;
+        touchState = null;
+        controller.classList.remove("dragging");
+        if (!wasMoved) {
+          controller.classList.toggle("vsc-touch-open");
+          e.preventDefault();
+        }
+        e.stopPropagation();
+      },
+      { passive: false }
     );
 
     shadow.querySelectorAll("button").forEach(function (button) {
@@ -2309,6 +2364,91 @@ function downloadDirectVideo(video, src) {
   resolveVideoTitle(video).then(function (title) {
     if (aborted) return;
 
+    function runInPageDirect() {
+      var startPromise =
+        threads > 1
+          ? probeRangeSupport(src, signal, 0)
+              .then(function (probe) {
+                if (aborted) return null;
+                if (probe && probe.supported && probe.totalSize >= 2 * 1024 * 1024) {
+                  var received = 0;
+                  var total = probe.totalSize;
+                  return fetchRangeToOpfsOrMemory(
+                    src,
+                    total,
+                    threads,
+                    signal,
+                    function (delta) {
+                      if (aborted) return;
+                      received += delta;
+                      var pct = Math.min(99, Math.round((received / total) * 100));
+                      var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
+                      setDownloadButtonState(
+                        video,
+                        "active",
+                        tag,
+                        "Downloading " + pct + "% (" + threads + " threads)... Click to cancel"
+                      );
+                    },
+                    probe.firstBytes,
+                    "direct"
+                  ).then(function (dl) {
+                    if (aborted) {
+                      if (dl && dl.mode === "opfs" && window.__vscCapture && window.__vscCapture.opfs) {
+                        window.__vscCapture.opfs.removeFile(dl.name);
+                      }
+                      return null;
+                    }
+                    var firstBytes = probe.firstBytes
+                      ? probe.firstBytes.slice(0, Math.min(probe.firstBytes.length, 256))
+                      : null;
+                    if (dl.mode === "opfs") {
+                      if (window.__vscCapture && window.__vscCapture.opfs) {
+                        window.__vscCapture.opfs.scheduleRemove(dl.name, 180000);
+                      }
+                      return {
+                        blob: dl.file,
+                        contentType: probe.contentType,
+                        firstBytes: firstBytes
+                      };
+                    }
+                    var cleanType =
+                      probe.contentType.split(";")[0].trim() || "application/octet-stream";
+                    var blob = new Blob(dl.chunks, { type: cleanType });
+                    dl.chunks.length = 0;
+                    return {
+                      blob: blob,
+                      contentType: probe.contentType,
+                      firstBytes: firstBytes
+                    };
+                  });
+                }
+                return runSingleThreadFetch(title);
+              })
+              .catch(function (err) {
+                if (aborted) throw err;
+                return runSingleThreadFetch(title);
+              })
+          : runSingleThreadFetch(title);
+
+      startPromise
+        .then(function (res) {
+          if (aborted || !res) return;
+          video.vsc.downloadJob = null;
+          var ext = guessExtFromMimeAndUrl(res.contentType, src, res.firstBytes);
+          triggerBlobDownload(res.blob, title + "." + ext);
+          flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
+        })
+        .catch(function (err) {
+          if (aborted) return;
+          log("Direct fetch failed, falling back to browser download: " + err, 4);
+          video.vsc.downloadJob = null;
+          var ext = guessExtFromUrl(src) || "mp4";
+          triggerUrlDownloadFallback(src, title + "." + ext);
+          flashDownloadResult(video, "✓", "Download started: " + title + "." + ext);
+        });
+    }
+
     if (tc.settings.backgroundDownload) {
       var bgJob = {
         kind: "direct",
@@ -2322,97 +2462,15 @@ function downloadDirectVideo(video, src) {
       };
       if (
         startBackgroundDownloadJob(video, bgJob, function () {
-          log("Direct background download fell back to browser download", 4);
-          triggerUrlDownloadFallback(src, title + "." + bgJob.ext);
-          flashDownloadResult(video, "✓", "Download started");
+          log("Direct background download fell back to in-page downloader", 4);
+          runInPageDirect();
         })
       ) {
         return;
       }
     }
 
-    var startPromise =
-      threads > 1
-        ? probeRangeSupport(src, signal, 0)
-            .then(function (probe) {
-              if (aborted) return null;
-              if (probe && probe.supported && probe.totalSize >= 2 * 1024 * 1024) {
-                var received = 0;
-                var total = probe.totalSize;
-                return fetchRangeToOpfsOrMemory(
-                  src,
-                  total,
-                  threads,
-                  signal,
-                  function (delta) {
-                    if (aborted) return;
-                    received += delta;
-                    var pct = Math.min(99, Math.round((received / total) * 100));
-                    var tag = threads > 1 ? threads + "× " + pct + "%" : pct + "%";
-                    setDownloadButtonState(
-                      video,
-                      "active",
-                      tag,
-                      "Downloading " + pct + "% (" + threads + " threads)... Click to cancel"
-                    );
-                  },
-                  probe.firstBytes,
-                  "direct"
-                ).then(function (dl) {
-                  if (aborted) {
-                    if (dl && dl.mode === "opfs" && window.__vscCapture && window.__vscCapture.opfs) {
-                      window.__vscCapture.opfs.removeFile(dl.name);
-                    }
-                    return null;
-                  }
-                  var firstBytes = probe.firstBytes
-                    ? probe.firstBytes.slice(0, Math.min(probe.firstBytes.length, 256))
-                    : null;
-                  if (dl.mode === "opfs") {
-                    if (window.__vscCapture && window.__vscCapture.opfs) {
-                      window.__vscCapture.opfs.scheduleRemove(dl.name, 180000);
-                    }
-                    return {
-                      blob: dl.file,
-                      contentType: probe.contentType,
-                      firstBytes: firstBytes
-                    };
-                  }
-                  var cleanType =
-                    probe.contentType.split(";")[0].trim() || "application/octet-stream";
-                  var blob = new Blob(dl.chunks, { type: cleanType });
-                  dl.chunks.length = 0;
-                  return {
-                    blob: blob,
-                    contentType: probe.contentType,
-                    firstBytes: firstBytes
-                  };
-                });
-              }
-              return runSingleThreadFetch(title);
-            })
-            .catch(function (err) {
-              if (aborted) throw err;
-              return runSingleThreadFetch(title);
-            })
-        : runSingleThreadFetch(title);
-
-    startPromise
-      .then(function (res) {
-        if (aborted || !res) return;
-        video.vsc.downloadJob = null;
-        var ext = guessExtFromMimeAndUrl(res.contentType, src, res.firstBytes);
-        triggerBlobDownload(res.blob, title + "." + ext);
-        flashDownloadResult(video, "✓", "Saved: " + title + "." + ext);
-      })
-      .catch(function (err) {
-        if (aborted) return;
-        log("Direct fetch failed, falling back to browser download: " + err, 4);
-        video.vsc.downloadJob = null;
-        var ext = guessExtFromUrl(src) || "mp4";
-        triggerUrlDownloadFallback(src, title + "." + ext);
-        flashDownloadResult(video, "✓", "Download started: " + title + "." + ext);
-      });
+    runInPageDirect();
   });
 }
 

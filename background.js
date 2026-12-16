@@ -1,6 +1,11 @@
 "use strict";
 
 var VscMuxer = (typeof globalThis !== "undefined" ? globalThis : self).VscMuxer;
+var hasDownloadsApi = Boolean(
+  typeof chrome !== "undefined" &&
+    chrome.downloads &&
+    typeof chrome.downloads.download === "function"
+);
 
 // Clean up any leftover OPFS temp files from a prior browser crash/restart
 if (VscMuxer && VscMuxer.opfs && typeof VscMuxer.opfs.cleanupStale === "function") {
@@ -61,6 +66,9 @@ if (chrome.downloads && chrome.downloads.onChanged) {
 }
 
 function saveBlobViaDownloadsApi(blobOrFile, filename, opfsNames) {
+  if (!hasDownloadsApi) {
+    return Promise.reject(new Error("downloads API unavailable"));
+  }
   return new Promise(function (resolve, reject) {
     var blobUrl = URL.createObjectURL(blobOrFile);
     var safeName = sanitizeFilename(filename);
@@ -115,6 +123,9 @@ function saveBlobViaDownloadsApi(blobOrFile, filename, opfsNames) {
 }
 
 function saveUrlViaDownloadsApi(url, filename) {
+  if (!hasDownloadsApi) {
+    return Promise.reject(new Error("downloads API unavailable"));
+  }
   return new Promise(function (resolve, reject) {
     var safeName = sanitizeFilename(filename);
     try {
@@ -2018,6 +2029,13 @@ chrome.runtime.onConnect.addListener(function (port) {
     if (msg.type === "start" && msg.job && !started) {
       if (signal && signal.aborted) return;
       started = true;
+      if (!hasDownloadsApi) {
+        emit({
+          type: "fallback",
+          reason: "chrome.downloads API is unavailable on Firefox for Android; falling back to in-page downloader"
+        });
+        return;
+      }
       var job = msg.job;
       tracker = createJobTracker(job, controller, emit);
       if (job.kind === "hls") {
