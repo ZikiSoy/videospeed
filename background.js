@@ -1,8 +1,10 @@
 "use strict";
 
 var VscMuxer = (typeof globalThis !== "undefined" ? globalThis : self).VscMuxer;
+var isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent || "");
 var hasDownloadsApi = Boolean(
-  typeof chrome !== "undefined" &&
+  !isAndroid &&
+    typeof chrome !== "undefined" &&
     chrome.downloads &&
     typeof chrome.downloads.download === "function"
 );

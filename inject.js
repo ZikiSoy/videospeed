@@ -1962,6 +1962,7 @@ function safeCopyBytes(raw) {
 
 function startBackgroundDownloadJob(video, job, onFallback) {
   if (
+    /Android/i.test(navigator.userAgent || "") ||
     !tc.settings.backgroundDownload ||
     typeof chrome === "undefined" ||
     !chrome.runtime ||
