@@ -1577,17 +1577,104 @@ function guessExtFromMimeAndUrl(mimeType, url, firstBytes) {
   return "mp4";
 }
 
+function createSafeBlobUrl(blob) {
+  try {
+    return { url: URL.createObjectURL(blob), revoker: URL };
+  } catch (e) {
+    try {
+      var pageUrl = window.wrappedJSObject && window.wrappedJSObject.URL;
+      if (pageUrl && typeof pageUrl.createObjectURL === "function") {
+        return { url: pageUrl.createObjectURL(blob), revoker: pageUrl };
+      }
+    } catch (e2) {}
+    throw e;
+  }
+}
+
+function showMobileSaveBanner(blobUrl, filename, revoker) {
+  try {
+    var existing = document.getElementById("vsc-mobile-save-banner");
+    if (existing) existing.remove();
+
+    var bar = document.createElement("div");
+    bar.id = "vsc-mobile-save-banner";
+    bar.style.cssText =
+      "position:fixed;left:12px;right:12px;bottom:16px;z-index:2147483647;" +
+      "background:#181c24;color:#ffffff;border:1px solid rgba(255,255,255,0.16);" +
+      "border-radius:12px;padding:10px 12px;display:flex;align-items:center;gap:10px;" +
+      "box-shadow:0 8px 24px rgba(0,0,0,0.4);font-family:sans-serif;font-size:13px;";
+
+    var link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = filename;
+    link.textContent = "↓ Save: " + filename;
+    link.style.cssText =
+      "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" +
+      "background:#2563eb;color:#ffffff;text-decoration:none;font-weight:600;" +
+      "padding:8px 12px;border-radius:8px;text-align:center;";
+    link.addEventListener("click", function () {
+      setTimeout(function () {
+        if (bar.parentNode) bar.remove();
+      }, 1500);
+    });
+
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.style.cssText =
+      "background:transparent;color:#98a2b3;border:none;font-size:20px;" +
+      "line-height:1;padding:4px 8px;cursor:pointer;flex-shrink:0;";
+    closeBtn.addEventListener("click", function () {
+      bar.remove();
+      try {
+        revoker.revokeObjectURL(blobUrl);
+      } catch (e) {}
+    });
+
+    bar.appendChild(link);
+    bar.appendChild(closeBtn);
+    (document.body || document.documentElement).appendChild(bar);
+
+    setTimeout(function () {
+      if (bar.parentNode) bar.remove();
+    }, 120000);
+  } catch (e) {}
+}
+
 function triggerBlobDownload(blob, filename) {
-  var url = URL.createObjectURL(blob);
-  var a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.style.display = "none";
-  (document.body || document.documentElement).appendChild(a);
-  a.click();
-  a.remove();
+  var created;
+  try {
+    created = createSafeBlobUrl(blob);
+  } catch (e) {
+    log("triggerBlobDownload createObjectURL failed: " + e, 3);
+    return;
+  }
+  var url = created.url;
+  var revoker = created.revoker || URL;
+  var isAndroid = /Android/i.test(navigator.userAgent || "");
+
+  try {
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    a.remove();
+  } catch (e) {
+    log("triggerBlobDownload a.click failed: " + e, 3);
+  }
+
+  // Firefox for Android often blocks synthetic a.click() after an async download
+  // (expired user gesture). Provide an explicit tap-to-save link with a fresh gesture.
+  if (isAndroid) {
+    showMobileSaveBanner(url, filename, revoker);
+  }
+
   setTimeout(function () {
-    URL.revokeObjectURL(url);
+    try {
+      revoker.revokeObjectURL(url);
+    } catch (e) {}
   }, 180000);
 }
 
