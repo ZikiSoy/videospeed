@@ -1641,6 +1641,28 @@ function showMobileSaveBanner(blobUrl, filename, revoker) {
   } catch (e) {}
 }
 
+function showMobileToast(text, isError) {
+  if (!/Android/i.test(navigator.userAgent || "")) return;
+  try {
+    var existing = document.getElementById("vsc-mobile-toast");
+    if (existing) existing.remove();
+    var el = document.createElement("div");
+    el.id = "vsc-mobile-toast";
+    el.textContent = String(text || "");
+    el.style.cssText =
+      "position:fixed;left:12px;right:12px;top:16px;z-index:2147483647;" +
+      "background:" +
+      (isError ? "#991b1b" : "#181c24") +
+      ";color:#ffffff;border-radius:10px;padding:10px 12px;" +
+      "font-family:sans-serif;font-size:12px;line-height:1.4;" +
+      "box-shadow:0 6px 20px rgba(0,0,0,0.35);word-break:break-word;";
+    (document.body || document.documentElement).appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.remove();
+    }, 6000);
+  } catch (e) {}
+}
+
 function triggerBlobDownload(blob, filename) {
   var created;
   try {
@@ -2251,8 +2273,9 @@ function fetchRangeToOpfsOrMemory(
   firstChunkBytes,
   prefix
 ) {
+  var isAndroid = /Android/i.test(navigator.userAgent || "");
   var opfsApi =
-    tc.settings.opfsDownload && window.__vscCapture && window.__vscCapture.opfs
+    !isAndroid && tc.settings.opfsDownload && window.__vscCapture && window.__vscCapture.opfs
       ? window.__vscCapture.opfs
       : null;
 
@@ -2514,6 +2537,7 @@ function downloadDirectVideo(video, src) {
               })
               .catch(function (err) {
                 if (aborted) throw err;
+                showMobileToast("Range failed -> 1-thread: " + err, true);
                 return runSingleThreadFetch(title);
               })
           : runSingleThreadFetch(title);
@@ -2774,6 +2798,7 @@ function tryDownloadDashMultiThreaded(video, info, onFallback) {
           .catch(function (err) {
             if (aborted) return;
             log("In-page DASH fallback failed, falling back to MSE: " + err, 4);
+            showMobileToast("DASH failed -> MSE fallback: " + err, true);
             video.vsc.downloadJob = null;
             onFallback();
           });
@@ -3499,7 +3524,8 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
       );
       var grandTotalSegs = vMedia.segments.length + (hasAudio ? aMedia.segments.length : 0);
       var doneCount = 0;
-      var opfsApi = tc.settings.opfsDownload && capture.opfs ? capture.opfs : null;
+      var isAndroid = /Android/i.test(navigator.userAgent || "");
+      var opfsApi = !isAndroid && tc.settings.opfsDownload && capture.opfs ? capture.opfs : null;
 
       function onSegDone() {
         doneCount++;
@@ -3608,6 +3634,7 @@ function tryDownloadHlsMultiThreaded(video, onFallback, skipBackground) {
     .catch(function (err) {
       if (aborted) return;
       log("HLS multi-thread download failed, falling back to MSE recording: " + err, 4);
+      showMobileToast("HLS failed -> MSE fallback: " + err, true);
       video.vsc.downloadJob = null;
       onFallback();
     });
